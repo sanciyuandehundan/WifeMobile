@@ -22,7 +22,7 @@ logger = logging.getLogger("mobile.her")
 
 ADDON_ID = "wife-mobile"
 ASR_URL = "ws://127.0.0.1:9881/v1/mic/remote?name=%E6%89%8B%E6%9C%BA"     # name=手机
-TOPICS = ["reply.delta", "reply.final", "reply.cancel", "presence", "share"]
+TOPICS = ["reply.delta", "reply.final", "reply.cancel", "presence", "share", "message"]
 TURN_SECONDS = 130
 # what she is told about where he is, in her input's 【附属应用】 (WifeBody add-on API "context")
 ON_PHONE = {"他在哪": "在用手机和她说话"}
@@ -286,6 +286,7 @@ class Her:
         client.on("reply.cancel", lambda b: later(self._tell_all, {"type": "cancel", "turn": b.get("turn_id")}))
         client.on("presence", lambda b: later(self._presence, bool(b.get("away"))))
         client.on("share", lambda b: later(self._share, b))
+        client.on("message", lambda b: later(self._written, b))
         self.name = client.health().get("name", "")
         try:
             self.voiceprints = client.request("voiceprint", {"action": "count"})["count"]
@@ -332,6 +333,16 @@ class Her:
             item = self._her(phones, live["text"])
             if self.away and self.call is None:        # her voice for it is being recorded
                 self._turns[body.get("turn_id")] = (item, phones)
+
+    def _written(self, body: dict) -> None:
+        """A message she wrote for his phone while he is away (WifeBody mind/sandbox.py message_phone, her doing's own
+        words: the user, 2026-11-08, a message reads differently from what she says aloud), to every phone, as it is,
+        with the video's link when she sends one; no voice."""
+        if body.get("text"):
+            item = {"type": "her", "id": item_id(), "t": now_ms(), "text": str(body["text"])}
+            if body.get("url"):
+                item["link"] = str(body["url"])
+            self._keep(item, list(self.phones.values()))
 
     def _share(self, body: dict) -> None:
         """A video she watched on her own and told him about (WifeBody mind/life.py): its title with the link, after

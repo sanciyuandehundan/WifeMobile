@@ -150,3 +150,16 @@ async def test_her_answer_as_she_writes_it_goes_to_the_phone_that_asked(her):
     her._asking = her.phones[phone.dev]
     her._reply({"turn_id": 9, "text": "欢迎", "source": ADDON_ID}, False)
     assert link.sent[-1] == {"type": "reply", "turn": 9, "text": "欢迎", "final": False}
+
+
+async def test_away_a_message_she_wrote_for_his_phone_goes_to_every_phone_as_written(her):
+    # WifeBody message_phone (the user, 2026-11-08: a message reads differently from what she says aloud)
+    here, there = Device(b"4" * 8, "小米", b"k" * 32, 0), Device(b"5" * 8, "iPhone", b"k" * 32, 0)
+    link = session()
+    her.connected(link, here)
+    her._phone(there)
+    her._written({"text": "刷到个西湖的视频，你回来一起看嘛", "title": "西湖一日游",
+                  "url": "https://www.bilibili.com/video/BV1xx411c7mD"})
+    [mine] = [m for m in link.sent if m["type"] == "her"]
+    assert mine["text"] == "刷到个西湖的视频，你回来一起看嘛" and mine["link"].endswith("BV1xx411c7mD")
+    assert "opus" not in mine and len(her.phones[there.dev].outbox.waiting()) == 1
