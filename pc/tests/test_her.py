@@ -117,7 +117,9 @@ async def test_a_photo_is_described_to_her(her):
     her.connected(link, phone)
     link.on_message({"type": "photo", "id": "p1", "t": 1, "jpeg": "AAAA", "text": "我的晚饭"})
     await settle()
-    assert her.client.asked[-1][1]["text"] == "（他从手机发来一张照片：一碗拉面）我的晚饭"
+    # the data-flow check, 2026-11-09 (误17): what she saw is her perception, not part of his words
+    assert her.client.asked[-1][1]["text"] == "[照片]我的晚饭"
+    assert her.client.asked[-1][1]["seen"] == ["他从手机发来一张照片：一碗拉面"]
 
 
 async def test_while_he_is_away_what_she_says_goes_to_every_phone_with_her_voice(her):

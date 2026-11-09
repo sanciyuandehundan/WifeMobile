@@ -169,21 +169,22 @@ class Her:
             if not his or not heard["text"]:       # not his voice, or nothing said: she does not take it
                 return self._got(phone, item)
             text = heard["text"]
-        elif kind == "photo":
+        seen = []                                  # what she saw: her perception, not his words (误17, 11-09)
+        if kind == "photo":
             try:
-                seen = (await asyncio.to_thread(client.request, "see", {"about": "他用手机拍了发给她的照片"},
-                                                upload=unb64(item["jpeg"]), timeout=60))["text"]
-                text = f"（他从手机发来一张照片：{seen}）"
+                looked = (await asyncio.to_thread(client.request, "see", {"about": "他用手机拍了发给她的照片"},
+                                                  upload=unb64(item["jpeg"]), timeout=60))["text"]
+                seen = [f"他从手机发来一张照片：{looked}"]
             except WifeError:                      # low-VRAM mode or screen privacy: she can't look at pictures
-                text = "（他从手机发来一张照片，她现在看不了图片）"
-            text += str(item.get("text") or "")
-        else:
+                seen = ["他从手机发来一张照片，她现在看不了图片"]
+            text = "[照片]" + str(item.get("text") or "")
+        elif kind != "voice":
             text = str(item.get("text") or "").strip()[:2000]
         self._asking = phone
         try:
             result = await asyncio.to_thread(client.request, "input", {
                 "text": text, "input_type": "voice" if kind == "voice" else "text", "present": False, "voice": False,
-                "wait": True}, timeout=TURN_SECONDS)
+                "wait": True, **({"seen": seen} if seen else {})}, timeout=TURN_SECONDS)
         finally:
             self._asking = None
         self._got(phone, item)
