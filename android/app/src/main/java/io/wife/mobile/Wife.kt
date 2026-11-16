@@ -372,7 +372,7 @@ object Wife {
     }
 
     fun wakeOffline() {
-        screen.update { it.copy(thinking = true, offline = "正在叫醒手机上的她…（大脑有 4.7 GB，要等一会儿）") }
+        screen.update { it.copy(thinking = true, offline = "正在叫醒手机上的她…（大脑文件大，要等一会儿）") }
         scope.launch(Dispatchers.IO) {
             val result = offline.load()
             screen.update { it.copy(thinking = false, offline = result) }

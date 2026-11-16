@@ -113,7 +113,7 @@
 | 电脑→手机 | `{"type":"reply","turn","text","final"}` 她正在说的话，一个字一个字地出来，只给界面看、不存；说完会另有一条 `her`。`{"type":"cancel","turn"}` 她这句被打断了 |
 | 电脑→手机 | `{"type":"state","name","awake","away","voiceprint"}` 她的名字、电脑上的她醒着没有、他是不是离开了电脑、手机声纹录了几段 |
 | 电脑→手机 | `{"type":"voiceprint","count","error"}` 录声纹的结果，`error` 可以没有 |
-| 电脑→手机 | `{"type":"here",…}` 电脑地址变了；`{"type":"card","name","system","card"}` 她的提示词和不常变的输入（WifeBody 附属接口的 `offline`），连上时和每 10 分钟发一次，安卓存下，连不上电脑时用同一个大脑当她 |
+| 电脑→手机 | `{"type":"here",…}` 电脑地址变了；`{"type":"card","name","system","card"}` 她的提示词和不常变的输入（WifeBody 附属接口的 `offline`），连上时和每 10 分钟发一次，安卓存下，连不上电脑时用手机上的大脑当她 |
 
 ### 送到
 

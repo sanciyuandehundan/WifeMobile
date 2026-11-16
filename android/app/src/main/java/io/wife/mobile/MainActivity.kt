@@ -640,11 +640,12 @@ private fun Offline(screen: Screen, p: Palette, pick: () -> Unit) {
         Spacer(Modifier.height(4.dp))
         val detail = screen.offline.ifEmpty {
             when {
-                model == null -> "用数据线把电脑上她的大脑拷进手机的“下载”：两个 qwen2.5-7b-instruct 分片和 " +
-                    "wife-chat.gguf（共 4.8 GB），再点下面选中它们。"
+                // what each state means in two sentences, without naming a model or its size (settings cleanup 11-16)
+                model == null -> "选好大脑文件、叫醒她以后，连不上电脑时手机上的她也能回你打的字。没选时，连不上电脑她就回不了你。" +
+                    "（用数据线把大脑文件拷进手机的“下载”，再点下面选中它们。）"
                 Wife.offline.card() == null -> "大脑放好了。先在家和她连一次，手机会记下她是谁。"
                 else -> "大脑放好了" + (if (lora == null) "（没有她的说话 LoRA）" else "") + "。连不上电脑时，你打的字由手机上的她回，" +
-                    "和电脑上是同一个大脑，只是慢一些，也不能用她的声音。"
+                    "比电脑上慢一些，也不能用她的声音。"
             }
         }
         Text(detail, color = p.muted, fontSize = 12.sp)
