@@ -56,6 +56,7 @@ class Link:
         self._last_here: dict | None = None
         self._published = 0.0
         self._tasks: list[asyncio.Task] = []
+        self._upkeep: asyncio.Task | None = None       # the DHT's, while that way of being found is on
 
     @property
     def name(self) -> str:
@@ -121,13 +122,7 @@ class Link:
     async def _watch(self) -> None:
         """Every 30 s: tell the phones connected when our address changed; keep the DHT entry fresh."""
         while True:
-            if self.store.find == "dht" and self.dht is None:
-                self.dht = Node(self.send, cache=self.store.dht_file, local=self.local, bootstrap=self.bootstrap)
-                self._tasks.append(asyncio.create_task(self.dht.maintain()))
-                await self.dht.join()
-            elif self.store.find != "dht" and self.dht is not None:
-                self.dht.save()
-                self.dht = None
+            await self._follow_find()
             here = self.here(nodes=False)
             changed = here != self._last_here
             self._last_here = here
@@ -137,6 +132,21 @@ class Link:
             if self.dht and (changed or time.time() - self._published > 3600):
                 await self.publish()
             await asyncio.sleep(30)
+
+    async def _follow_find(self) -> None:
+        """Into the DHT when he chose to be found through it, out of it, its upkeep too, when he chose otherwise
+        (代码检查-1117: the upkeep went on asking the public DHT after he had turned it off)."""
+        if self.store.find == "dht" and self.dht is None:
+            self.dht = Node(self.send, cache=self.store.dht_file, local=self.local, bootstrap=self.bootstrap)
+            self._upkeep = asyncio.create_task(self.dht.maintain())
+            self._tasks.append(self._upkeep)
+            await self.dht.join()
+        elif self.store.find != "dht" and self.dht is not None:
+            self.dht.save()
+            self.dht = None
+            if self._upkeep is not None:
+                self._upkeep.cancel()
+                self._upkeep = None
 
     async def publish(self) -> None:
         here = self.here(nodes=False)
@@ -154,6 +164,10 @@ class Link:
         return f"wife://pair?v=1&pc={b64(public)}&s={b64(self.pairing.secret)}&n={quote(self.name)}&l={lan}"
 
     def end_pairing(self) -> None:
+        """The code is shown no more. One a phone has just used stays its minute, its secret gone already, to give
+        that phone its reply again if the first was lost (代码检查-1117: the window ended it as the phone paired)."""
+        if self.pairing is not None and self.pairing.answered and time.monotonic() <= self.pairing.until:
+            return
         self.pairing = None
 
     def _pair(self, data: bytes, address) -> None:

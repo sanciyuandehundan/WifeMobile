@@ -109,7 +109,7 @@ class Window(AddonWindow):
         self.address.setText("、".join(away) if away else "没有（这个网络没有 IPv6）：外出时手机连不上")
 
     def _find(self, value: str) -> None:
-        self.bridge.store.set(find=value)
+        self.bridge.run(lambda: self.bridge.store.set(find=value))     # on the link's thread, as pairing writes
         self.status.setText("改好了。手机下次在家连上 WiFi、或下次通话时会知道。")
         QTimer.singleShot(1500, self.refresh)
 

@@ -27,6 +27,8 @@ logger = logging.getLogger("mobile.dht")
 BOOTSTRAP = (("router.bittorrent.com", 6881), ("dht.transmissionbt.com", 6881), ("dht.libtorrent.org", 25401))
 K, ALPHA, TIMEOUT = 8, 8, 2.0
 ITEM_SECONDS, PEER_SECONDS = 2 * 3600, 30 * 60
+# what other nodes may make us keep, at most (代码检查-1117: immutable items and announced hashes had no cap)
+MAX_ITEMS, MAX_HASHES = 2000, 2000
 
 
 def distance(a: bytes, b: bytes) -> int:
@@ -226,6 +228,8 @@ class Node:
             peers[compact((addr[0], port))] = time.time()
             if len(peers) > 100:
                 del peers[min(peers, key=peers.get)]
+            if len(self.peers) > MAX_HASHES:
+                del self.peers[min(self.peers, key=lambda h: max(self.peers[h].values(), default=0))]
             return self._reply(query, addr)
         if method == b"get":
             body = {"token": token, "nodes": self._nodes(args[b"target"])}
@@ -247,6 +251,7 @@ class Node:
             return self._reply(query, addr, error=(205, "message (v field) too big"))
         if b"k" not in args:                       # immutable item: its hash is its name
             self.items[hashlib.sha1(encode(value)).digest()] = {"v": value, "at": time.time()}
+            self._trim()
             return self._reply(query, addr)
         key, salt, seq, sig = args[b"k"], args.get(b"salt", b""), int(args[b"seq"]), args[b"sig"]
         if len(salt) > 64:
@@ -262,9 +267,12 @@ class Node:
         if old and old.get("seq", 0) > seq:
             return self._reply(query, addr, error=(302, "sequence number less than current"))
         self.items[target] = {"v": value, "k": key, "sig": sig, "seq": seq, "at": time.time()}
-        if len(self.items) > 2000:
-            del self.items[min(self.items, key=lambda t: self.items[t]["at"])]
+        self._trim()
         self._reply(query, addr)
+
+    def _trim(self) -> None:
+        if len(self.items) > MAX_ITEMS:
+            del self.items[min(self.items, key=lambda t: self.items[t]["at"])]
 
     # ── looking things up ──
     async def lookup(self, target: bytes, method: bytes, args: dict,

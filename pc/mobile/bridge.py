@@ -31,7 +31,7 @@ class Bridge(QObject):
         self.store = Store(root / "data")
         self.loop = asyncio.new_event_loop()
         self.link = Link(self.store, on_session=self._connected, on_ended=self._ended,
-                         on_paired=lambda d: self.paired.emit(d.name), on_show=self.show.emit)
+                         on_paired=self._paired, on_show=self.show.emit)
         self.her: Her | None = None                # made on the link's thread, which it runs on
 
     def start(self) -> None:
@@ -66,7 +66,7 @@ class Bridge(QObject):
                 logger.exception("和 Wife 绑定失败")
 
     async def _her(self) -> None:
-        self.her = Her(self.binding, self.root / "data" / "chat")
+        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()))
         self.her.start()
 
     def stop(self) -> None:
@@ -111,12 +111,18 @@ class Bridge(QObject):
         return self.run(phones)
 
     # ── settings ──
+    def _paired(self, device) -> None:
+        if self.her is not None:
+            self.her.paired(device)
+        self.paired.emit(device.name)
+
     def forget(self, dev: bytes) -> None:
         def forget() -> None:
             for session, device in list(self.link.sessions.values()):
                 if device.dev == dev:
                     session.hang_up()
-                    self.her.forget(device)
+            if dev in self.store.devices:           # connected or not, it has an outbox here
+                self.her.forget(self.store.devices[dev])
             self.store.forget(dev)
         self.run(forget)
         self.changed.emit()

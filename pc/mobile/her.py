@@ -58,7 +58,9 @@ class Call:
 
 
 class Her:
-    def __init__(self, binding: Path, folder: Path) -> None:
+    def __init__(self, binding: Path, folder: Path, devices=()) -> None:
+        """``devices``: the paired phones, each with its outbox from the start, so what she says while one is not
+        connected waits for it (代码检查-1117: after a restart it was dropped until that phone had dialled once)."""
         self.binding, self.folder = binding, folder
         self.loop = asyncio.get_running_loop()
         self.client: Client | None = None
@@ -70,6 +72,12 @@ class Her:
         self._streams: dict[int, dict] = {}        # her voice for words said while he is away, by stream
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}   # turn → her item and the phones that got it
         self._tasks: list[asyncio.Task] = []
+        for device in devices:
+            self._phone(device)
+
+    def paired(self, device: Device) -> None:
+        """A phone paired just now."""
+        self._phone(device)
 
     def start(self) -> None:
         self._tasks = [asyncio.create_task(self._connect()), asyncio.create_task(self._fetch_card())]

@@ -165,3 +165,13 @@ async def test_away_a_message_she_wrote_for_his_phone_goes_to_every_phone_as_wri
     [mine] = [m for m in link.sent if m["type"] == "her"]
     assert mine["text"] == "刷到个西湖的视频，你回来一起看嘛" and mine["link"].endswith("BV1xx411c7mD")
     assert "opus" not in mine and len(her.phones[there.dev].outbox.waiting()) == 1
+
+
+async def test_after_a_restart_what_she_writes_waits_for_a_phone_not_yet_connected(tmp_path):
+    """代码检查-1117: her phones were known only once one dialled; restarted while his phone was away, what she wrote
+    for it went nowhere."""
+    phone = Device(b"6" * 8, "小米", b"k" * 32, 0)
+    her = Her(tmp_path / "binding.json", tmp_path / "chat", [phone])
+    her.client, her.awake = Wife(), True
+    her._written({"text": "你到家了没呀"})
+    assert [m["text"] for m in her.phones[phone.dev].outbox.waiting()] == ["你到家了没呀"]

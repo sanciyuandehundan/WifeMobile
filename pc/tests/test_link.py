@@ -105,3 +105,35 @@ async def test_at_home_the_phone_asks_where_the_computer_is(link):
     data, _ = await phone.reply()
     here = phone.open_reply(data)
     assert here["type"] == "here" and here["find"] == "ipv6" and "nodes" not in here
+
+
+async def test_the_reply_stays_for_a_lost_one_after_the_window_ends_the_code(link):
+    """代码检查-1117: the window ended pairing the moment the phone paired (on_paired), and with it the reply kept for
+    a phone that did not hear it: his phone said it failed, the computer had it paired."""
+    link.on_paired = lambda device: link.end_pairing()
+    phone = await Phone().open()
+    await phone.pair(link.begin_pairing(), at(link))
+    phone.send(phone.pair_request, at(link))
+    data, _ = await phone.reply()
+    assert data == phone.pair_reply
+
+
+async def test_turning_the_dht_off_stops_its_upkeep(link):
+    """代码检查-1117: switched to another way, the old upkeep went on asking the public DHT every five minutes."""
+    link.bootstrap = ()
+    link.store.set(find="dht")
+    await link._follow_find()
+    upkeep = link._upkeep
+    assert link.dht is not None and not upkeep.done()
+    link.store.set(find="ipv6")
+    await link._follow_find()
+    await asyncio.sleep(0)
+    assert link.dht is None and upkeep.cancelled()
+
+
+def test_settings_are_replaced_whole(tmp_path):
+    from mobile.store import Store
+    store = Store(tmp_path)
+    store.set(find="dht")
+    assert Store(tmp_path).find == "dht" and sorted(p.name for p in tmp_path.iterdir()) == ["devices.json",
+                                                                                             "settings.json"]

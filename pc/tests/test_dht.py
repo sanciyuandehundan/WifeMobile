@@ -64,3 +64,18 @@ def test_node_ids_follow_the_public_ip_as_bep_42_shows():
         assert node_id[:2].hex() == prefix[:4] and node_id[2] & 0xF8 == int(prefix[4:], 16) & 0xF8
         assert is_secure(bytes.fromhex(prefix) + bytes(16) + bytes([rand]), ip)
         assert not is_secure(bytes.fromhex(prefix) + bytes(16) + bytes([rand]), "8.8.8.8")
+
+
+def test_what_other_nodes_make_us_keep_has_a_cap():
+    """代码检查-1117: immutable items skipped the cap, and announced hashes had none: a node on the DHT could fill
+    this computer's memory."""
+    from mobile import dht
+    node = Node(lambda data, addr: None, local=True, bootstrap=())
+    addr = ("127.0.0.1", 6881)
+    token = node._token(addr, node._secrets[0])
+    for i in range(dht.MAX_ITEMS + 50):
+        node._put({b"t": b"aa", b"y": b"q"}, {b"token": token, b"v": b"x%d" % i}, addr)
+    for i in range(dht.MAX_HASHES + 50):
+        node._answer({b"t": b"aa", b"y": b"q", b"q": b"announce_peer",
+                      b"a": {b"id": bytes(20), b"info_hash": i.to_bytes(20, "big"), b"port": 1, b"token": token}}, addr)
+    assert len(node.items) == dht.MAX_ITEMS and len(node.peers) == dht.MAX_HASHES

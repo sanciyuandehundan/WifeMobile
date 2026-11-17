@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -15,6 +16,13 @@ FIND = ("ipv6", "dht", "pair")
 
 class _Blob(ctypes.Structure):
     _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _write(path: Path, text: str) -> None:
+    """Replaced whole (代码检查-1117): a half-written devices.json kept this program from starting."""
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def _dpapi(data: bytes, protect: bool) -> bytes:
@@ -69,9 +77,8 @@ class Store:
     def _save(self) -> None:
         devices = [{"dev": b64(d.dev), "name": d.name, "key": b64(_dpapi(d.key, True)), "paired": d.paired}
                    for d in self.devices.values()]
-        (self.folder / "devices.json").write_text(json.dumps(devices, ensure_ascii=False, indent=1), encoding="utf-8")
-        (self.folder / "settings.json").write_text(json.dumps(self.settings, ensure_ascii=False, indent=1),
-                                                   encoding="utf-8")
+        _write(self.folder / "devices.json", json.dumps(devices, ensure_ascii=False, indent=1))
+        _write(self.folder / "settings.json", json.dumps(self.settings, ensure_ascii=False, indent=1))
 
     def add(self, dev: bytes, name: str, key: bytes) -> Device:
         device = self.devices[dev] = Device(dev, name, key, time.time())
