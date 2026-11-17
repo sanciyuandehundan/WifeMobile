@@ -71,7 +71,7 @@ public indirect enum Ben: Equatable {
             return .dict(items)
         case UInt8(ascii: "0")...UInt8(ascii: "9"):
             guard let colon = b[i...].firstIndex(of: UInt8(ascii: ":")),
-                  let n = Int(String(decoding: b[i..<colon], as: UTF8.self)), colon + 1 + n <= b.count else { return nil }
+                  let n = Int(String(decoding: b[i..<colon], as: UTF8.self)), n <= b.count - colon - 1 else { return nil }
             i = colon + 1 + n
             return .bytes(Data(b[(colon + 1)..<i]))
         default:

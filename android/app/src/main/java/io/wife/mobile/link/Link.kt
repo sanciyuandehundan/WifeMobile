@@ -75,7 +75,7 @@ class Link(private val keep: Keep) {
                 data[0] == 'd'.code.toByte() -> dht.received(data, from)
                 data.startsWith("WP1") && data.size > 35 -> pairing[Crypto.b64(data.copyOfRange(3, 35))]?.complete(data to from)
                 data.startsWith("WM1") -> handshake(data, from)
-                data.startsWith("WC") -> session?.takeIf { it.sid.contentEquals(data.copyOfRange(2, 6)) }?.received(data, from)
+                data.startsWith("WC") && data.size >= 6 -> session?.takeIf { it.sid.contentEquals(data.copyOfRange(2, 6)) }?.received(data, from)
             }
         }
     }
