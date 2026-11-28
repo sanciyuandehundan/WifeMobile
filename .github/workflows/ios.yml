@@ -17,6 +17,13 @@ jobs:
         working-directory: ios/WifeLink
         run: swift test
 
+      - name: Test the native audio ring
+        working-directory: ios/WifeLink
+        run: |
+          xcrun clang -std=c11 -I Sources/AudioRing/include Sources/AudioRing/AudioRing.c \
+            Tests/NativeAudioRing/AudioRingTests.c -o "$RUNNER_TEMP/audio-ring-tests"
+          "$RUNNER_TEMP/audio-ring-tests"
+
       - name: Make the Xcode project
         working-directory: ios
         run: |

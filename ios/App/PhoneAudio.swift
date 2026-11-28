@@ -46,9 +46,6 @@ final class PhoneAudio {
         }
         if mode == .relay {
             try session.setPreferredIOBufferDuration(0.005)
-            if #available(iOS 18.0, *) {
-                try session.setIntendedSpatialExperience(.bypassed)
-            }
         }
         try session.setActive(true)
         self.mode = mode

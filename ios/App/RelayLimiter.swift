@@ -20,7 +20,7 @@ final class RelayLimiter: AUAudioUnit {
 
     static func make(_ done: @escaping (AVAudioUnit?) -> Void) {
         _ = registered
-        AVAudioUnit.instantiate(with: component, options: [.loadInProcess]) { unit, _ in
+        AVAudioUnit.instantiate(with: component, options: []) { unit, _ in
             DispatchQueue.main.async { done(unit) }
         }
     }

@@ -163,7 +163,7 @@ final class Player: ObservableObject {
 
     func stop() {
         guard let player else { return }
-        player = nil
+        self.player = nil
         playing = nil
         player.stop()
         audio.engine.stop()
