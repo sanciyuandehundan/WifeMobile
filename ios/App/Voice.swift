@@ -51,7 +51,7 @@ final class Voice {
             let buffers = UnsafeMutableAudioBufferListPointer(list)
             let left = buffers[0].mData!.assumingMemoryBound(to: Float.self)
             let right = buffers[1].mData!.assumingMemoryBound(to: Float.self)
-            silence.pointee = (self?.fill(left, right, Int(count)) ?? 0) == 0
+            silence.pointee = ObjCBool((self?.fill(left, right, Int(count)) ?? 0) == 0)
             return noErr
         }
         self.source = source
