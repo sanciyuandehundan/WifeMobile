@@ -10,9 +10,10 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
-from .crypto import hk
+from .crypto import b64, hk
 
 PING, PONG, AUDIO, MESSAGE, ACK, BYE = 1, 2, 3, 4, 5, 6
+RELAY = 7
 DEAD, RESEND, PIECE, WINDOW = 20.0, 0.3, 1000, 32
 
 
@@ -29,6 +30,7 @@ class Session:
         self._send, self.sid, self.addr = send, sid, addr
         self._out, self._in = ChaCha20Poly1305(send_key), ChaCha20Poly1305(recv_key)
         self.on_message, self.on_audio, self.on_closed = on_message, on_audio, on_closed
+        self.on_relay = lambda data: None
         self.ping_every = ping              # the phone's pace (protocol.md: 5 s in front, 45 s for the resident service)
         self._n = 0
         self._top, self._recent = 0, set()
@@ -57,6 +59,18 @@ class Session:
     def audio(self, frame: bytes) -> None:
         self._audio = (self._audio + 1) & 0xFFFF
         self._packet(AUDIO, self._audio.to_bytes(2, "big") + frame)
+
+    def relay_audio(self, data: bytes) -> bool:
+        if self.closed or len(data) > 1169:
+            return False
+        self._packet(RELAY, data)
+        return True
+
+    def relay_message(self, data: bytes) -> bool:
+        if self.closed or len(data) > 16368 or len(self._waiting) > 64:
+            return False
+        self.message({"type": "relay-record", "data": b64(data)})
+        return True
 
     def message(self, message: dict) -> None:
         """Reliable and in order. Long ones go in 1000-byte pieces (a bigger datagram gets cut up on the way and
@@ -109,6 +123,8 @@ class Session:
             self._packet(PONG, body)
         elif kind == AUDIO:
             self.on_audio(int.from_bytes(body[:2], "big"), body[2:])
+        elif kind == RELAY:
+            self.on_relay(body)
         elif kind == MESSAGE:
             self._deliver(int.from_bytes(body[:4], "big"), body[4:])
         elif kind == ACK:

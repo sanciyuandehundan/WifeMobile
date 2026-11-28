@@ -7,7 +7,9 @@ import WifeLink
 final class Voice {
     private let session: Session
     private let playbackOnly: Bool
-    private let engine = AVAudioEngine()
+    private let audio = PhoneAudio.shared
+    private var engine: AVAudioEngine { audio.engine }
+    private var mode: PhoneAudio.Mode { playbackOnly ? .bedtime : .call }
     private var source: AVAudioSourceNode?
     private let herFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     private let mic: MicEncoder?
@@ -23,7 +25,7 @@ final class Voice {
     private var decodedCount = 0
     private var decodedAt = 0
     var speaker = true { didSet { route() } }
-    var muted = false { didSet { if running { engine.mainMixerNode.outputVolume = muted ? 0 : 1 } } }
+    var muted = false { didSet { source?.volume = muted ? 0 : 1 } }
 
     init(session: Session, playbackOnly: Bool = false) {
         self.session = session
@@ -36,12 +38,8 @@ final class Voice {
     deinit { opus_decoder_destroy(decoder) }
 
     func start() throws {
-        let session = AVAudioSession.sharedInstance()
-        if playbackOnly {
-            try activatePlayback()
-        } else {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-            try session.setActive(true)
+        try audio.claim(mode)
+        if !playbackOnly {
             route()
             try engine.inputNode.setVoiceProcessingEnabled(true)
             try listen()
@@ -63,7 +61,7 @@ final class Voice {
                                                          queue: nil) { [weak self] _ in self?.changed() }
         if playbackOnly {
             interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
-                object: session, queue: .main) { [weak self] note in
+                object: audio.session, queue: .main) { [weak self] note in
                     let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                     let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                     if type == AVAudioSession.InterruptionType.began.rawValue {
@@ -75,7 +73,7 @@ final class Voice {
                     }
                 }
         }
-        engine.mainMixerNode.outputVolume = muted ? 0 : 1
+        source.volume = muted ? 0 : 1
         engine.prepare()
         try engine.start()
         running = true
@@ -85,26 +83,27 @@ final class Voice {
     private var interruptions: NSObjectProtocol?
     private var interrupted = false
     private var paused = false
-    private let setup = DispatchQueue(label: "wife.voice")
+    private var listening = false
 
     /// Taps the microphone in whatever format it has now (a Bluetooth headset records at a different rate).
     private func listen() throws {
-        engine.inputNode.removeTap(onBus: 0)
+        if listening { engine.inputNode.removeTap(onBus: 0); listening = false }
         let input = engine.inputNode.outputFormat(forBus: 0)
         try mic?.reset(input)
         engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in self?.heardHim(buffer) }
+        listening = true
     }
 
     private func changed() {
-        setup.async { [weak self] in                     // not inside the notification: tearing down there can deadlock
-            guard let self, self.running else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.running, self.audio.mode == self.mode else { return }
             if !self.playbackOnly { try? self.listen() }
             self.resume()
         }
     }
 
     private func resume() {
-        guard running, !paused, !interrupted, !engine.isRunning else { return }
+        guard running, !paused, !interrupted, !engine.isRunning, audio.mode == mode else { return }
         try? engine.start()
     }
 
@@ -112,32 +111,34 @@ final class Voice {
         running = false
         if let changes { NotificationCenter.default.removeObserver(changes) }
         if let interruptions { NotificationCenter.default.removeObserver(interruptions) }
-        if !playbackOnly { engine.inputNode.removeTap(onBus: 0) }
+        guard audio.mode == mode else { return }
         engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    private func activatePlayback() throws {
-        let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.playback, options: [.mixWithOthers])
-        try audio.setActive(true)
+        if listening { engine.inputNode.removeTap(onBus: 0); listening = false }
+        if let source { engine.detach(source); self.source = nil }
+        audio.release(mode)
     }
 
     func pausePlayback() {
+        guard running, !paused else { return }
+        stop()
         paused = true
-        engine.pause()
     }
 
     func resumePlayback() {
-        guard running, !interrupted else { return }
-        paused = false
-        try? activatePlayback()
-        resume()
+        guard !interrupted else { return }
+        if paused {
+            paused = false
+            do { try start() } catch { stop() }
+        } else if running {
+            try? audio.session.setActive(true)
+            resume()
+        }
     }
 
     /// A headset when there is one, else the loudspeaker or the earpiece as he chose.
     private func route() {
-        let session = AVAudioSession.sharedInstance()
+        guard audio.mode == .call else { return }
+        let session = audio.session
         let headset = session.currentRoute.outputs.contains {
             [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio].contains($0.portType) }
         try? session.overrideOutputAudioPort(speaker && !headset ? .speaker : .none)

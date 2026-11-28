@@ -5,9 +5,12 @@ import PackageDescription
 let package = Package(
     name: "WifeLink",
     platforms: [.iOS(.v16), .macOS(.v13)],
-    products: [.library(name: "WifeLink", targets: ["WifeLink"])],
+    products: [.library(name: "WifeLink", targets: ["WifeLink"]),
+               .library(name: "AudioRing", targets: ["AudioRing"])],
     targets: [
         .target(name: "WifeLink"),
-        .testTarget(name: "WifeLinkTests", dependencies: ["WifeLink"]),
-    ]
+        .target(name: "AudioRing"),
+        .testTarget(name: "WifeLinkTests", dependencies: ["WifeLink", "AudioRing"]),
+    ],
+    cLanguageStandard: .c11
 )

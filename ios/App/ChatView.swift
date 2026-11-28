@@ -7,17 +7,20 @@ import SwiftUI
 struct ChatView: View {
     @EnvironmentObject var wife: Wife
     @ObservedObject var player = Wife.shared.player
+    @ObservedObject private var relay = Wife.shared.computerAudio
     @StateObject var recorder = Recorder()
     @State var typed = ""
     @State var speaking = false                 // the hold-to-talk button in place of the keyboard
     @State var camera = false
     @State var picked: PhotosPickerItem?
     @State var settings = false
+    @State var computerAudio = false
     @State var looking: Item?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var status: String {
+        if relay.enabled { return relay.settling ? "中转 · 哄睡中" : relay.status }
         if !wife.connected { return wife.connecting ? "正在连她…" : "没连上电脑" }
         if wife.awake == false { return "她在休息" }
         if wife.sleeping { return "哄睡中" }
@@ -37,6 +40,7 @@ struct ChatView: View {
         .overlay { if recorder.recording { RecordingBadge(recorder: recorder) } }
         .onChange(of: recorder.recording) { wife.recordingBedtime($0) }
         .sheet(isPresented: $settings) { SettingsView() }
+        .sheet(isPresented: $computerAudio) { ComputerAudioView(relay: relay) }
         .fullScreenCover(isPresented: Binding(get: { wife.inCall }, set: { _ in })) { CallView() }
         .onChange(of: picked) { item in
             guard let item else { return }
@@ -58,6 +62,11 @@ struct ChatView: View {
                     .font(.footnote).foregroundStyle(wife.sleeping ? P.nightLight : P.muted)
             }
             Spacer()
+            Button { computerAudio = true } label: {
+                Image(systemName: "headphones").font(.system(size: 19))
+                    .foregroundStyle(relay.enabled ? P.accent : P.muted).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("电脑音频中转")
             Button(action: wife.call) {
                 Image(systemName: "phone.fill").font(.system(size: 17)).foregroundStyle(P.accent)
                     .frame(width: 44, height: 44).background(P.soft).clipShape(Circle())
@@ -181,6 +190,56 @@ struct ChatView: View {
     func send() {
         wife.type(typed)
         typed = ""
+    }
+}
+
+private struct ComputerAudioView: View {
+    @EnvironmentObject var wife: Wife
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var relay: ComputerAudio
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar(title: "电脑音频", done: { dismiss() })
+            ScrollView {
+                VStack(spacing: 14) {
+                    Card {
+                        Toggle("转到 AirPods", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
+                            .tint(P.accent).disabled(wife.inCall || !wife.paired)
+                        Text(relay.status).font(.footnote).foregroundStyle(P.muted)
+                        Text("电脑上选好要转发的播放设备。插线优先，拔线后自动换到无线。")
+                            .font(.footnote).foregroundStyle(P.muted)
+                    }
+                    Card {
+                        Heading("她在房间里")
+                        Picker("位置", selection: $relay.profile) {
+                            ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(relay.tracking ? "正在跟随头部方向" : "头部方向暂不可用，保持固定定位")
+                            .font(.footnote).foregroundStyle(P.muted)
+                        Button("把现在的方向设为正前方") { relay.calibrate() }
+                            .disabled(!relay.tracking).tint(P.accent)
+                    }
+                    Card {
+                        slider("电脑媒体", $relay.mediaVolume)
+                        slider("她的声音", $relay.wifeVolume)
+                        slider("哄睡", $relay.bedVolume)
+                        Button(relay.settling ? "停下哄睡" : "开始哄睡") { relay.sleep() }
+                            .disabled(!relay.enabled).tint(P.accent)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .background(P.window.ignoresSafeArea())
+    }
+
+    private func slider(_ title: String, _ volume: Binding<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).foregroundStyle(P.text)
+            Slider(value: volume, in: 0...1) { Text(title) }.tint(P.accent)
+        }
     }
 }
 

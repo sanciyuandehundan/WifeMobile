@@ -66,10 +66,11 @@ class Bridge(QObject):
                 logger.exception("和 Wife 绑定失败")
 
     async def _her(self) -> None:
-        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()))
+        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()), store=self.store)
         self.her.start()
 
     def stop(self) -> None:
+        asyncio.run_coroutine_threadsafe(self.her.relay.stop(), self.loop).result(8)
         self.run(self.her.stop)
         self.run(self.link.stop)
         self.loop.call_soon_threadsafe(self.loop.stop)

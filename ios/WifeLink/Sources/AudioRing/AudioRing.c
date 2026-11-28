@@ -1,0 +1,127 @@
+// Adapted from USBPhoneSpeaker, copyright 2026 USBPhoneSpeaker contributors (MIT).
+// See ../../USBPhoneSpeaker-MIT.txt.
+#include "AudioRing.h"
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct AudioRing {
+    float *samples;
+    uint32_t capacity, channels, target, maximum;
+    _Atomic uint64_t read, write, floor;
+    _Atomic uint32_t underruns, dropped;
+    atomic_bool finished;
+    int primed;
+};
+
+AudioRing *ring_create(uint32_t rate, uint32_t channels, uint32_t target_ms) {
+    AudioRing *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->capacity = rate / 2;
+    r->channels = channels;
+    r->target = rate * target_ms / 1000;
+    r->maximum = rate * (target_ms + 25) / 1000;
+    atomic_init(&r->read, 0);
+    atomic_init(&r->write, 0);
+    atomic_init(&r->floor, 0);
+    atomic_init(&r->finished, false);
+    atomic_init(&r->underruns, 0);
+    atomic_init(&r->dropped, 0);
+    r->samples = calloc((size_t)r->capacity * channels, sizeof(float));
+    if (!r->samples) { free(r); return NULL; }
+    return r;
+}
+
+void ring_destroy(AudioRing *r) { free(r->samples); free(r); }
+
+bool ring_write(AudioRing *r, const float *samples, uint32_t frames) {
+    uint64_t write = atomic_load_explicit(&r->write, memory_order_relaxed);
+    uint64_t read = atomic_load_explicit(&r->read, memory_order_acquire);
+    if (frames > r->capacity - (write - read)) {
+        atomic_fetch_add_explicit(&r->dropped, frames, memory_order_relaxed);
+        return false;
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        memcpy(r->samples + ((write + i) % r->capacity) * r->channels,
+               samples + i * r->channels, r->channels * sizeof(float));
+    }
+    atomic_store_explicit(&r->write, write + frames, memory_order_release);
+    return true;
+}
+
+uint32_t ring_read(AudioRing *r, float *left, float *right, uint32_t frames, bool live) {
+    uint64_t read = atomic_load_explicit(&r->read, memory_order_relaxed);
+    const uint64_t floor = atomic_load_explicit(&r->floor, memory_order_acquire);
+    if (read < floor) {
+        read = floor;
+        r->primed = 0;
+    }
+    uint64_t write = atomic_load_explicit(&r->write, memory_order_acquire);
+    uint64_t available = write - read;
+    if (live && available > r->maximum && available > frames + r->target) {
+        uint64_t discard = available - frames - r->target;
+        read += discard;
+        available -= discard;
+        atomic_fetch_add_explicit(&r->dropped, (uint32_t)discard, memory_order_relaxed);
+    }
+    if (available >= r->target + frames || (!live && atomic_load_explicit(&r->finished, memory_order_acquire)))
+        r->primed = 1;
+    uint32_t take = r->primed ? (available < frames ? (uint32_t)available : frames) : 0;
+    uint32_t consume = take;
+    if (live && take == frames && frames > 1) {
+        // Different hardware clocks slowly fill or drain the ring. Spread a one-sample correction across this slice.
+        if (available > r->target + frames + r->target / 3) ++consume;
+        else if (available + r->target / 3 < r->target + frames) --consume;
+    }
+    float *outputs[] = {left, right};
+    for (uint32_t c = 0; c < r->channels; c++) {
+        for (uint32_t i = 0; i < take; i++) {
+            float at = (float)i * consume / take;
+            uint32_t a = (uint32_t)at;
+            uint32_t b = a + 1 < consume ? a + 1 : a;
+            float x = r->samples[((read + a) % r->capacity) * r->channels + c];
+            float y = r->samples[((read + b) % r->capacity) * r->channels + c];
+            outputs[c][i] = x + (at - a) * (y - x);
+        }
+        memset(outputs[c] + take, 0, (frames - take) * sizeof(float));
+    }
+    atomic_store_explicit(&r->read, read + consume, memory_order_release);
+    if (r->primed && take < frames) {
+        r->primed = 0;
+        atomic_fetch_add_explicit(&r->underruns, 1, memory_order_relaxed);
+    }
+    return take;
+}
+
+void ring_finish(AudioRing *r) { atomic_store_explicit(&r->finished, true, memory_order_release); }
+
+uint64_t ring_clear(AudioRing *r) {
+    uint64_t write = atomic_load_explicit(&r->write, memory_order_acquire);
+    atomic_store_explicit(&r->finished, false, memory_order_release);
+    atomic_store_explicit(&r->floor, write, memory_order_release);
+    return write;
+}
+
+uint64_t ring_position(AudioRing *r) { return atomic_load_explicit(&r->read, memory_order_acquire); }
+
+uint32_t ring_buffered(AudioRing *r) {
+    // UI reads concurrently with both ends; it must not report an unsigned underflow.
+    uint64_t read = atomic_load_explicit(&r->read, memory_order_acquire);
+    uint64_t write = atomic_load_explicit(&r->write, memory_order_acquire);
+    return write >= read ? (uint32_t)(write - read) : 0;
+}
+uint32_t ring_underruns(AudioRing *r) { return atomic_load_explicit(&r->underruns, memory_order_relaxed); }
+uint32_t ring_dropped(AudioRing *r) { return atomic_load_explicit(&r->dropped, memory_order_relaxed); }
+
+void relay_limit(float *left, float *right, uint32_t frames, float *gain, float release) {
+    float g = *gain;
+    for (uint32_t i = 0; i < frames; i++) {
+        float peak = fmaxf(fabsf(left[i]), fabsf(right[i]));
+        float required = peak > 0.89f ? 0.89f / peak : 1.0f;
+        g = fminf(required, g + (1.0f - g) * release);
+        left[i] *= g;
+        right[i] *= g;
+    }
+    *gain = g;
+}

@@ -1,0 +1,281 @@
+import AVFoundation
+import SwiftUI
+import WifeLink
+
+final class ComputerAudio: ObservableObject {
+    @Published private(set) var enabled = false
+    @Published private(set) var status = "没开"
+    @Published private(set) var tracking = false
+    @Published private(set) var settling = false
+    @Published var profile = HeadPose.Profile.desk { didSet { mixer.pose.profile = profile } }
+    @Published var mediaVolume = 0.8 { didSet { mixer.mediaGain = Float(mediaVolume) } }
+    @Published var wifeVolume = 0.8 { didSet { mixer.wifeGain = Float(wifeVolume) } }
+    @Published var bedVolume = 0.6 { didSet { mixer.bedGain = Float(bedVolume) } }
+    var muted = false { didSet { mixer.muted = muted } }
+
+    private enum Via: Hashable { case usb, wireless }
+    private struct Route: Equatable {
+        let via: Via
+        let token: UInt64
+    }
+    private let usb: RelayUSB
+    private let mixer = RelayMixer()
+    private var effect: AVAudioUnit?
+    private var creatingEffect = false
+    private var session: Session?
+    private var timer: DispatchSourceTimer?
+    private var offered: [Via: Route] = [:]
+    private var active: Route?
+    private var lastPulse = 0.0
+    private var lastReady = 0.0
+    private var lastListen = 0.0
+    private var nextPrepare = 0.0
+    private var interrupted = false
+    private var recording = false
+    private var wantsBed = false
+    private let incomingLock = NSLock()
+    private var incoming: [(Data, Session)] = []
+    private var draining = false
+
+    init(vault: Vault) {
+        usb = RelayUSB(vault: vault)
+        usb.record = { [weak self] in self?.receive($0, via: .usb) }
+        usb.disconnected = { [weak self] in self?.lost(.usb) }
+        mixer.report = { [weak self] stream, sample, whole, final in
+            guard let self, let active = self.active else { return }
+            self.send(active, final ? "played" : "progress", stream: stream, sample: sample, info: ["whole": whole])
+        }
+        let notifications = NotificationCenter.default
+        notifications.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.routeChanged()
+        }
+        notifications.addObserver(forName: .AVAudioEngineConfigurationChange, object: PhoneAudio.shared.engine, queue: .main) {
+            [weak self] _ in DispatchQueue.main.async { self?.routeChanged() }
+        }
+        notifications.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
+            [weak self] note in
+            guard let self, self.enabled else { return }
+            let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            self.interrupted = type == AVAudioSession.InterruptionType.began.rawValue
+            if self.interrupted { self.pause("系统打断，已暂停") }
+            else { self.prepare() }
+        }
+    }
+
+    func setEnabled(_ on: Bool) {
+        guard enabled != on else { return }
+        enabled = on
+        if !on {
+            session?.message(["type": "relay", "on": false])
+            offered.values.forEach { send($0, "bye") }
+            offered.removeAll()
+            pause("没开")
+            timer?.cancel()
+            timer = nil
+            usb.stop()
+            wantsBed = false
+            return
+        }
+        status = "等电脑连接"
+        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用无线" }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+        self.timer = timer
+        lastListen = -100
+        nextPrepare = 0
+    }
+
+    func setSession(_ session: Session?) {
+        if self.session === session { return }
+        lost(.wireless)
+        self.session = session
+        lastListen = -100
+    }
+
+    func enqueue(_ bytes: Data, session: Session) {
+        incomingLock.lock()
+        if incoming.count < 48 { incoming.append((bytes, session)) }
+        let schedule = !draining
+        draining = true
+        incomingLock.unlock()
+        if schedule { DispatchQueue.main.async { [weak self] in self?.drain() } }
+    }
+
+    private func drain() {
+        incomingLock.lock()
+        let packets = incoming
+        incoming.removeAll(keepingCapacity: true)
+        draining = false
+        incomingLock.unlock()
+        for (bytes, session) in packets where self.session === session {
+            if let record = RelayRecord(bytes) { receive(record, via: .wireless) }
+        }
+    }
+
+    func wireless(_ message: [String: Any]) {
+        if message["type"] as? String == "relay-status" {
+            if enabled && active == nil, let note = message["note"] as? String { status = note }
+        } else if let bytes = (message["data"] as? String).flatMap(Crypto.unb64), let record = RelayRecord(bytes) {
+            receive(record, via: .wireless)
+        }
+    }
+
+    func calibrate() {
+        if mixer.pose.calibrate() {
+            if let active { send(active, "calibrate", info: ["position": profile.rawValue]) }
+        } else {
+            status = "等耳机开始提供头部方向，再归零"
+        }
+    }
+
+    func sleep() {
+        guard let active else { return }
+        wantsBed.toggle()
+        send(active, "sleep", info: ["on": wantsBed])
+    }
+
+    func parkForRecording() throws -> (PhoneAudio.Mode, () -> Void) {
+        guard profile == .bed else { throw MicEncoder.Problem(errorDescription: "桌前中转不会打开手机麦克风") }
+        recording = true
+        pause("按住说话，松手恢复耳机")
+        return (.bedRecord, { [weak self] in
+            guard let self else { return }
+            self.recording = false
+            self.nextPrepare = 0
+            self.prepare()
+        })
+    }
+
+    private func lost(_ via: Via) {
+        offered.removeValue(forKey: via)
+        if active?.via == via {
+            clear()
+            status = "连接断了，正在换路"
+        }
+    }
+
+    private func clear() {
+        mixer.reset(wifi: false)
+        active = nil
+        settling = false
+    }
+
+    private func pause(_ note: String) {
+        offered.values.forEach { send($0, "ready", info: ["on": false]) }
+        clear()
+        mixer.stop()
+        tracking = false
+        status = note
+    }
+
+    private func routeChanged() {
+        guard enabled, !recording, !interrupted else { return }
+        if mixer.running && (!PhoneAudio.shared.stereoHeadphones || !PhoneAudio.shared.engine.isRunning) {
+            pause("耳机路由改变，已暂停")
+        }
+        prepare()
+    }
+
+    private func prepare() {
+        guard enabled, !offered.isEmpty, !interrupted, !recording, !mixer.running else { return }
+        guard let effect else {
+            if !creatingEffect {
+                creatingEffect = true
+                RelayLimiter.make { [weak self] effect in
+                    guard let self else { return }
+                    self.creatingEffect = false
+                    self.effect = effect
+                    if effect == nil { self.status = "没能打开中转混音器" }
+                    else { self.prepare() }
+                }
+            }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= nextPrepare else { return }
+        nextPrepare = now + 2
+        do {
+            try mixer.start(effect)
+            status = "耳机就绪，等电脑切换"
+            lastReady = -100
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func send(_ to: Route, _ action: String, stream: UInt64 = 0, sample: UInt64 = 0, info: [String: Any] = [:]) {
+        let data = JSON.data(info.merging(["action": action]) { _, new in new })
+        let record = RelayRecord(.control, route: to.token, stream: stream, sample: sample, payload: data)
+        switch to.via {
+        case .usb: usb.send(record)
+        case .wireless:
+            if action == "played" || action == "sleep" {
+                session?.confirmRelay(record.bytes)
+            } else {
+                session?.sendRelay(record.bytes)
+            }
+        }
+    }
+
+    private func receive(_ record: RelayRecord, via: Via) {
+        guard enabled else { return }
+        let path = Route(via: via, token: record.route)
+        if record.track != .control {
+            if path == active && mixer.running { mixer.receive(record) }
+            return
+        }
+        guard let body = JSON.object(record.payload), let action = body["action"] as? String else { return }
+        if action == "offer" {
+            offered[via] = path
+            prepare()
+            send(path, "ready", info: ["on": mixer.running])
+            return
+        }
+        guard offered[via] == path else { return }
+        switch action {
+        case "active":
+            guard mixer.running, active?.via != .usb || via == .usb else { return }
+            if active != path {
+                clear()
+                mixer.reset(wifi: via == .wireless)
+                active = path
+                status = via == .usb ? "USB 中转中" : "无线中转中"
+                if wantsBed { send(path, "sleep", info: ["on": true]) }
+            }
+            lastPulse = ProcessInfo.processInfo.systemUptime
+        case "inactive", "error":
+            if active == path { clear() }
+            if active == nil { status = (body["note"] as? String) ?? "等电脑连接" }
+        case "pulse":
+            if active == path { lastPulse = ProcessInfo.processInfo.systemUptime }
+        case "sleep":
+            if active == path {
+                settling = body["on"] as? Bool ?? false
+                wantsBed = settling
+            }
+        default:
+            if active == path { mixer.control(record, body) }
+        }
+    }
+
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextPrepare && PhoneAudio.shared.stereoHeadphones { prepare() }
+        if now - lastListen >= 2 {
+            lastListen = now
+            session?.message(["type": "relay", "on": true])
+        }
+        if now - lastReady >= 0.75 {
+            lastReady = now
+            offered.values.forEach { send($0, "ready", info: ["on": mixer.running]) }
+        }
+        if active != nil && now - lastPulse > 3 {
+            clear()
+            status = "电脑没有回应，等它重新连接"
+        }
+        mixer.tick()
+        if tracking != mixer.pose.tracking { tracking = mixer.pose.tracking }
+    }
+}

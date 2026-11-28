@@ -66,17 +66,29 @@ final class Recorder: ObservableObject {
     @Published private(set) var recording = false
     @Published private(set) var level: Float = 0
     @Published private(set) var started = Date()
-    private var engine: AVAudioEngine?
+    private let audio = PhoneAudio.shared
+    private var mode: PhoneAudio.Mode?
+    private var resume: (() -> Void)?
     private let mic = MicEncoder()
     private var frames: [Data] = []
     private let lock = NSLock()
 
     func start() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-        try session.setActive(true)
-        let engine = AVAudioEngine()
-        try engine.inputNode.setVoiceProcessingEnabled(true)
+        let (mode, resume) = try audio.beforeRecording()
+        var started = false
+        var claimed = false
+        var tapped = false
+        let engine = audio.engine
+        defer {
+            if !started {
+                if tapped { engine.inputNode.removeTap(onBus: 0) }
+                if claimed { audio.release(mode) }
+                resume()
+            }
+        }
+        try audio.claim(mode)
+        claimed = true
+        if mode == .record { try engine.inputNode.setVoiceProcessingEnabled(true) }
         _ = engine.mainMixerNode                          // the voice processor runs with its output side on
         let input = engine.inputNode.outputFormat(forBus: 0)
         try mic.reset(input)
@@ -92,18 +104,25 @@ final class Recorder: ObservableObject {
             let level = self.mic.level
             DispatchQueue.main.async { self.level = level }
         }
+        tapped = true
         engine.prepare()
         try engine.start()
-        self.engine = engine
-        started = Date()
+        self.mode = mode
+        self.resume = resume
+        self.started = Date()
+        started = true
         recording = true
     }
 
     /// What was recorded: (frames packed as in a message, ms).
     func stop() -> (Data, Int) {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        if let mode {
+            audio.engine.inputNode.removeTap(onBus: 0)
+            audio.release(mode)
+            self.mode = nil
+            resume?()
+            resume = nil
+        }
         recording = false
         level = 0
         lock.lock()
@@ -115,32 +134,40 @@ final class Recorder: ObservableObject {
 }
 
 /// Plays one voice message at a time: his recorded at 16 kHz, hers at 48 kHz.
-final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class Player: ObservableObject {
     @Published private(set) var playing: String?
-    private var player: AVAudioPlayer?
+    private let audio = PhoneAudio.shared
+    private var player: AVAudioPlayerNode?
 
     func play(_ id: String, _ recording: Data, rate: Int32) {
         stop()
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .defaultToSpeaker])
-        try? session.setActive(true)
-        guard let player = try? AVAudioPlayer(data: Recording.wav(Recording.decode(recording, rate: rate), rate: Int(rate)))
-        else { return }
-        player.delegate = self
-        player.play()
+        let samples = Recording.decode(recording, rate: rate)
+        let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+        guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(samples.count)), let out = buffer.floatChannelData?[0] else { return }
+        do { try audio.claim(.message) } catch { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for i in samples.indices { out[i] = Float(samples[i]) / 32768 }
+        let player = AVAudioPlayerNode()
+        audio.engine.attach(player)
+        audio.engine.connect(player, to: audio.engine.mainMixerNode, format: format)
         self.player = player
         playing = id
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
+            DispatchQueue.main.async {
+                if let self, self.player === player { self.stop() }
+            }
+        }
+        do { try audio.engine.start(); player.play() } catch { stop() }
     }
 
     func stop() {
-        player?.stop()
+        guard let player else { return }
         player = nil
         playing = nil
-    }
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async {
-            if self.player === player { self.stop() }
-        }
+        player.stop()
+        audio.engine.stop()
+        audio.engine.detach(player)
+        audio.release(.message)
     }
 }

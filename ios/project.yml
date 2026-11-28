@@ -17,6 +17,9 @@ targets:
     sources: [App]
     dependencies:
       - package: WifeLink
+        product: WifeLink
+      - package: WifeLink
+        product: AudioRing
       - package: Opus
         product: Copus
     info:
@@ -32,6 +35,7 @@ targets:
         NSMicrophoneUsageDescription: 打电话和发语音时用，你的声音传给电脑上的她。
         NSCameraUsageDescription: 扫电脑上的配对码，拍照片发给她。
         NSLocalNetworkUsageDescription: 在家时直接连电脑上的她。
+        NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里。
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.wife.mobile

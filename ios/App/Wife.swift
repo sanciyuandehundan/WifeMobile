@@ -24,6 +24,7 @@ final class Wife: ObservableObject {
         didSet {
             voice?.muted = muted
             bedtime?.muted = muted
+            computerAudio.muted = muted
             if muted { player.stop() }
         }
     }
@@ -47,7 +48,8 @@ final class Wife: ObservableObject {
     let keep = Vault()
     let chat = Chat()
     let player = Player()
-    let stay = Stay()
+    lazy var computerAudio = ComputerAudio(vault: keep)
+    private let phoneAudio = PhoneAudio.shared
     lazy var link: WifeLink.Link = {                 // SwiftUI has a Link of its own
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -67,6 +69,13 @@ final class Wife: ObservableObject {
 
     init() {
         items = chat.items
+        phoneAudio.beforeRecording = { [weak self] in
+            guard let self else { return (.record, {}) }
+            self.player.stop()
+            if self.computerAudio.enabled { return try self.computerAudio.parkForRecording() }
+            self.bedtime?.pausePlayback()
+            return (.record, { [weak self] in self?.bedtime?.resumePlayback() })
+        }
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
                                                 queue: .main) { [weak self] change in
             guard let self, self.bedtime != nil,
@@ -89,7 +98,7 @@ final class Wife: ObservableObject {
 
     func foreground() {
         front = true
-        stay.stop()
+        phoneAudio.stay(false)
         refresh()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         guard paired else { return }
@@ -110,6 +119,14 @@ final class Wife: ObservableObject {
         front = false
         scheduleFetch()
         guard !inCall else { return }
+        if computerAudio.enabled {
+            if let session {
+                pace(session, 45)
+                session.message(["type": "hello", "app": "standby", "sleep": true])
+            }
+            if stayConnected { phoneAudio.stay(true) }
+            return
+        }
         if bedtime != nil, let session {
             pace(session, 45)
             session.message(["type": "hello", "app": "standby", "sleep": true])
@@ -120,7 +137,7 @@ final class Wife: ObservableObject {
             session?.hangUp()
             return
         }
-        stay.start()
+        phoneAudio.stay(true)
         if let session {
             pace(session, 45)
             session.message(["type": "hello", "app": "standby", "sleep": true])
@@ -179,10 +196,18 @@ final class Wife: ObservableObject {
         connecting = true
         let staying = !front && fetching == nil
         let app = front ? "open" : staying ? "standby" : "fetch"
+        let relay = computerAudio
         work.async {
             let made = self.link.dial(ping: staying ? 45 : 5) { session in
-                session.onMessage = { message in DispatchQueue.main.async { self.heard(message) } }
+                session.onMessage = { [weak session] message in DispatchQueue.main.async {
+                    if let type = message["type"] as? String, type.hasPrefix("relay-"),
+                       self.session !== session { return }
+                    self.heard(message)
+                } }
                 session.onAudio = { [weak self] seq, frame in (self?.voice ?? self?.bedtime)?.heard(seq, frame) }
+                session.onRelay = { [weak session] bytes in
+                    if let session { relay.enqueue(bytes, session: session) }
+                }
                 session.onClosed = { DispatchQueue.main.async { self.closed(session) } }
             }
             DispatchQueue.main.async {
@@ -199,6 +224,7 @@ final class Wife: ObservableObject {
 
     private func opened(_ session: Session, app: String) {
         self.session = session
+        computerAudio.setSession(session)
         connected = true
         note = ""
         attempts = 0
@@ -215,6 +241,7 @@ final class Wife: ObservableObject {
         ticker?.cancel()
         ticker = nil
         self.session = nil
+        computerAudio.setSession(nil)
         link.ended()
         connected = false
         sleepAvailable = false
@@ -238,6 +265,8 @@ final class Wife: ObservableObject {
     private func heard(_ message: [String: Any]) {
         if fetching != nil { quietThenFetched(after: 3) }
         switch message["type"] as? String {
+        case "relay-record", "relay-status":
+            computerAudio.wireless(message)
         case "state":
             awake = message["awake"] as? Bool
             away = message["away"] as? Bool ?? false
@@ -392,6 +421,7 @@ final class Wife: ObservableObject {
     }
 
     func toggleSleep() {
+        if computerAudio.enabled { computerAudio.sleep(); return }
         guard let session, awake == true else {
             note = "先连上电脑上的她"
             return
@@ -405,9 +435,9 @@ final class Wife: ObservableObject {
     }
 
     private func startBedtime() {
-        guard let session, !sleeping else { return }
+        guard let session, !sleeping, !computerAudio.enabled else { return }
         if !inCall {
-            stay.stop()
+            phoneAudio.stay(false)
             player.stop()
             let audio = Voice(session: session, playbackOnly: true)
             audio.muted = muted
@@ -431,7 +461,7 @@ final class Wife: ObservableObject {
         bedtime = nil
         audio.stop()
         if !front && paired {
-            if stayConnected { stay.start() } else { session?.hangUp() }
+            if stayConnected { phoneAudio.stay(true) } else { session?.hangUp() }
         }
     }
 
@@ -442,6 +472,10 @@ final class Wife: ObservableObject {
     // ── a call ──
 
     func call() {
+        guard !computerAudio.enabled else {
+            note = "先停电脑音频中转，再打电话"
+            return
+        }
         guard !sleeping else {
             note = "先停下哄睡，再打电话"
             return
@@ -457,7 +491,7 @@ final class Wife: ObservableObject {
                     self.note = "没有麦克风权限就没法通话"
                     return
                 }
-                guard self.session === session, !self.inCall else { return }
+                guard self.session === session, !self.inCall, !self.computerAudio.enabled else { return }
                 self.player.stop()
                 let voice = Voice(session: session)
                 voice.muted = self.muted
@@ -486,7 +520,7 @@ final class Wife: ObservableObject {
         sleeping = false
         if !front, let session {
             if stayConnected {
-                stay.start()
+                phoneAudio.stay(true)
                 pace(session, 45)
             } else {
                 session.hangUp()
@@ -497,6 +531,19 @@ final class Wife: ObservableObject {
     func setNear(_ near: Bool) {
         self.near = near
         if inCall { session?.message(["type": "call", "on": true, "near": near]) }
+    }
+
+    func setComputerAudio(_ on: Bool) {
+        guard !inCall else { return }
+        if on {
+            player.stop()
+            if sleeping {
+                session?.message(["type": "sleep", "on": false])
+                stopBedtime()
+            }
+        }
+        computerAudio.setEnabled(on)
+        if on && session == nil { connect() }
     }
 
     // ── his voiceprint, recorded on this phone ──
@@ -515,6 +562,7 @@ final class Wife: ObservableObject {
     // ── pairing ──
 
     func pair(_ qr: String) {
+        setComputerAudio(false)
         note = "正在和电脑配对…"
         work.async {
             let problem = self.link.pair(qr, phoneName: UIDevice.current.name)

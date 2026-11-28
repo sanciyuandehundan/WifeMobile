@@ -10,6 +10,7 @@ public final class Session {
     public private(set) var address: Endpoint
     public var onMessage: ([String: Any]) -> Void = { _ in }
     public var onAudio: (Int, Data) -> Void = { _, _ in }
+    public var onRelay: (Data) -> Void = { _ in }
     public var onClosed: () -> Void = {}
     /// Seconds between pings, the pace the computer was told (5 with the app in front).
     public var pingEvery: TimeInterval
@@ -66,6 +67,14 @@ public final class Session {
         let seq = audioSeq
         lock.unlock()
         packet(Session.audio, withUnsafeBytes(of: seq.bigEndian) { Data($0) } + frame)
+    }
+
+    public func sendRelay(_ record: Data) {
+        if record.count <= 1169 { packet(7, record) }
+    }
+
+    public func confirmRelay(_ record: Data) {
+        message(["type": "relay-record", "data": Crypto.b64(record)])
     }
 
     public func message(_ message: [String: Any]) { self.message(json: JSON.data(message)) }
@@ -133,6 +142,8 @@ public final class Session {
             packet(Session.pong, body)
         case Session.audio where body.count >= 2:
             onAudio(Int(body[0]) << 8 | Int(body[1]), Data(body.dropFirst(2)))
+        case 7 where body.count <= 1169:
+            onRelay(body)
         case Session.message where body.count >= 5:
             deliver(body.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }, Data(body.dropFirst(4)))
         case Session.ack where body.count >= 4:

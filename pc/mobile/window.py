@@ -6,10 +6,11 @@ import time
 import segno
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QButtonGroup, QLabel, QPushButton, QRadioButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QLabel, QComboBox, QPushButton, QRadioButton, QVBoxLayout, QWidget
 from wife_addon.style import AddonWindow, control_row, label, section, toggle_row
 
 from .link import PAIRING_SECONDS
+from .relay_capture import endpoints
 
 FIND = [("ipv6", "IPv6 直连", "不经过任何人。家里宽带要有 IPv6，光猫或路由器放行 UDP 18766。"
                                 "你在外面时家里地址变了，要等回家连上 WiFi 才会更新。"),
@@ -60,6 +61,15 @@ class Window(AddonWindow):
 
         self.devices = section("配对过的手机", self.body)
 
+        relay = section("电脑音频中转", self.body)
+        self.endpoint = QComboBox()
+        self._endpoints()
+        self.endpoint.currentIndexChanged.connect(self._select_endpoint)
+        relay.add_row(control_row("采集的 Windows 播放设备", "在手机开启中转后，只采集这里选定的设备。", self.endpoint))
+        remote = toggle_row(relay, "允许公网 IPv6 中转", "关闭时只通过 USB 或本地网络发送电脑音频。",
+                            bool(bridge.store.settings.get("relay_remote")))
+        remote.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_remote=on)))
+
         find = section("你不在电脑旁时，手机怎么找到电脑", self.body)
         self.choices = QButtonGroup(self)
         for value, title, description in FIND:
@@ -83,10 +93,27 @@ class Window(AddonWindow):
         self.refresh()
 
     def present(self) -> None:
+        self._endpoints()
         self.refresh()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _endpoints(self):
+        self.endpoint.blockSignals(True)
+        self.endpoint.clear()
+        self.endpoint.addItem("不转发电脑音频", "")
+        current = self.bridge.store.settings.get("relay_endpoint", "")
+        for identifier, name in endpoints():
+            self.endpoint.addItem(name, identifier)
+        if current and self.endpoint.findData(current) < 0:
+            self.endpoint.addItem("上次选择的设备不在", current)
+        self.endpoint.setCurrentIndex(self.endpoint.findData(current))
+        self.endpoint.blockSignals(False)
+
+    def _select_endpoint(self, index):
+        endpoint = self.endpoint.itemData(index)
+        self.bridge.run(lambda: self.bridge.store.set(relay_endpoint=endpoint))
 
     def refresh(self) -> None:
         phones = self.bridge.phones()

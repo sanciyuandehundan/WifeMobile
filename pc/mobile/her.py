@@ -14,6 +14,7 @@ from wife_addon import Client, WifeError
 
 from .chat import Outbox, item_id, now_ms
 from .crypto import unb64
+from .relay import Relay
 from .session import Session
 from .store import Device
 from .voice import TAIL, MicIn, VoiceOut, encode_her, her_recording, his_recording, wav
@@ -69,7 +70,7 @@ class Bed:
 
 
 class Her:
-    def __init__(self, binding: Path, folder: Path, devices=()) -> None:
+    def __init__(self, binding: Path, folder: Path, devices=(), *, store=None) -> None:
         """``devices``: the paired phones, each with its outbox from the start, so what she says while one is not
         connected waits for it (代码检查-1117: after a restart it was dropped until that phone had dialled once)."""
         self.binding, self.folder = binding, folder
@@ -86,6 +87,8 @@ class Her:
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}   # turn → her item and the phones that got it
         self._tasks: list[asyncio.Task] = []
         self._subscription_lock = asyncio.Lock()
+        self.relay = None if store is None else Relay(lambda: store.devices, store.settings,
+                                                       self._relay_request, self._relay_result)
         for device in devices:
             self._phone(device)
 
@@ -95,6 +98,8 @@ class Her:
 
     def start(self) -> None:
         self._tasks = [asyncio.create_task(self._connect()), asyncio.create_task(self._fetch_card())]
+        if self.relay is not None:
+            self.relay.start()
 
     def stop(self) -> None:
         self._drop_bed(stop_source=False)
@@ -110,11 +115,15 @@ class Her:
         phone.session, phone.app = session, "standby"
         session.on_message = lambda message: self._message(phone, message)
         session.on_audio = lambda seq, frame: self._audio(phone, seq, frame)
+        if self.relay is not None:
+            session.on_relay = lambda data: self.relay.wireless(phone, data)
         session.message(self._state())
         if self.card:
             session.message(self.card)
 
     def ended(self, session: Session, device: Device) -> None:
+        if self.relay is not None:
+            self.relay.ended(session)
         phone = self.phones.get(device.dev)
         if phone is not None and phone.session is session:
             phone.session = None
@@ -125,6 +134,8 @@ class Her:
             self._listen()
 
     def forget(self, device: Device) -> None:
+        if self.relay is not None:
+            self.relay.forget(device)
         self.phones.pop(device.dev, None)
 
     def _phone(self, device: Device) -> Phone:
@@ -143,7 +154,15 @@ class Her:
     # ── what the phone says ──
     def _message(self, phone: Phone, message: dict) -> None:
         kind = message.get("type")
-        if kind == "hello":
+        if self.relay is not None and kind == "relay":
+            self.relay.listen(phone, message.get("on") is True)
+        elif self.relay is not None and kind == "relay-record" and isinstance(message.get("data"), str):
+            try:
+                data = unb64(message["data"])
+            except ValueError:
+                return
+            self.relay.wireless(phone, data)
+        elif kind == "hello":
             phone.app = str(message.get("app") or "open")
             phone.sleep = bool(message.get("sleep"))
             for item in phone.outbox.waiting():
@@ -262,7 +281,8 @@ class Her:
                 phone.send({"type": "sleep", "on": self.bed is not None and self.bed.phone is phone,
                             "note": "哄睡没能切换，再试一次"})
             return {}
-        if state["active"] and phone.connected and phone.session is session:
+        relayed = self.relay is not None and self.relay.active is not None and self.relay.active.wire.device is phone.device
+        if state["active"] and phone.connected and phone.session is session and not relayed:
             self._bed_for(phone)
         elif not state["enabled"] and request.get("on"):
             phone.send({"type": "sleep", "on": False, "note": "电脑上的声音关着"})
@@ -391,6 +411,8 @@ class Her:
         client.on("audio.chunk", lambda b: later(self._audio_chunk, b["stream_id"], b["data"]))
         client.on("audio.end", lambda b: later(self._audio_end, b["stream_id"], True))
         client.on("audio.cancel", lambda b: later(self._audio_end, b["stream_id"], False))
+        if self.relay is not None:
+            client.on("relay.script", lambda b: later(self.relay.script, b))
         client.on("reply.delta", lambda b: later(self._reply, b, False))
         client.on("reply.final", lambda b: later(self._reply, b, True))
         client.on("reply.cancel", lambda b: later(self._tell_all, {"type": "cancel", "turn": b.get("turn_id")}))
@@ -477,6 +499,9 @@ class Her:
 
     def _audio_start(self, body: dict) -> None:
         sid, rate, channels = body["stream_id"], int(body.get("sample_rate", 32000)), int(body.get("channels", 1))
+        if self.relay is not None and body.get("kind") in ("relay", "relay-bed"):
+            self.relay.audio_start(body)
+            return
         if body.get("kind") == "sleep":
             phone = next((p for p in self.phones.values() if p.device.dev.hex() == body.get("session")
                           and p.connected and p.sleep), None)
@@ -497,7 +522,9 @@ class Her:
                                                 "channels": int(body.get("channels", 1)), "pcm": bytearray()}
 
     def _audio_chunk(self, stream_id: int, data: bytes) -> None:
-        if self.bed is not None and self.bed.stream == stream_id:
+        if self.relay is not None and stream_id in self.relay.streams:
+            self.relay.audio_chunk(stream_id, data)
+        elif self.bed is not None and self.bed.stream == stream_id:
             self.bed.voice.chunk(stream_id, data)
         elif (stream := self._streams.get(stream_id)) is not None:
             if "live" in stream:
@@ -506,6 +533,9 @@ class Her:
                 stream["pcm"] += data
 
     def _audio_end(self, stream_id: int, whole: bool) -> None:
+        if self.relay is not None and stream_id in self.relay.streams:
+            self.relay.audio_end(stream_id, whole)
+            return
         if self.bed is not None and self.bed.stream == stream_id:
             bed = self.bed
             remaining = bed.voice.end_bed(stream_id)
@@ -539,6 +569,21 @@ class Her:
     def _finished(self, stream_id: int, played: bool) -> None:
         if self.client is not None:
             self.loop.run_in_executor(None, self.client.playback_finished, stream_id, played)
+
+    async def _relay_request(self, method, body):
+        if self.client is None:
+            raise OSError("先让电脑上的 Wife 醒着")
+        return await asyncio.to_thread(self.client.request, method, body, timeout=2)
+
+    def _relay_result(self, stream_id, whole, sample, *, final=True):
+        if self.client is not None:
+            asyncio.create_task(self._report_relay_result(stream_id, whole, sample, final))
+
+    async def _report_relay_result(self, sid, whole, sample, final):
+        try:
+            await self._relay_request("audio-result", {"id": sid, "played": whole, "samples": sample, "final": final})
+        except (OSError, TimeoutError, WifeError) as exc:
+            logger.debug("手机播放进度没能送达：%s", exc)
 
     async def _fetch_card(self) -> None:
         """Her prompt and what seldom changes about her and him, for the phone to be her when it can't reach us."""
