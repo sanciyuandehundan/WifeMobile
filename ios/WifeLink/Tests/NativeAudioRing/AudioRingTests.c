@@ -1,6 +1,7 @@
 #include "AudioRing.h"
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 
 int main(void) {
     float input[1920], left[480], right[480];
