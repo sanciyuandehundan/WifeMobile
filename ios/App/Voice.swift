@@ -6,10 +6,11 @@ import WifeLink
 /// canceller) keeps her voice from the speaker out of the microphone.
 final class Voice {
     private let session: Session
+    private let playbackOnly: Bool
     private let engine = AVAudioEngine()
     private var source: AVAudioSourceNode?
-    private let herFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
-    private let mic = MicEncoder()
+    private let herFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+    private let mic: MicEncoder?
     private let decoder: OpaquePointer
     private let lock = NSLock()
     private var frames: [Int: Data] = [:]
@@ -18,36 +19,39 @@ final class Voice {
     private var firstAt = Date()
     private var running = false
     private var missing = 0
-    private var decoded = [Float](repeating: 0, count: 5760)   // her current frame, played from ``decodedAt`` on
+    private var decoded = [Float](repeating: 0, count: 2 * 5760)
     private var decodedCount = 0
     private var decodedAt = 0
     var speaker = true { didSet { route() } }
-    private(set) var micFrames = 0                     // his frames sent, hers in and played (shown during a call)
-    private(set) var herIn = 0
-    private(set) var herOut = 0
+    var muted = false { didSet { if running { engine.mainMixerNode.outputVolume = muted ? 0 : 1 } } }
 
-    init(session: Session) {
+    init(session: Session, playbackOnly: Bool = false) {
         self.session = session
+        self.playbackOnly = playbackOnly
+        mic = playbackOnly ? nil : MicEncoder()
         var error: Int32 = 0
-        decoder = opus_decoder_create(48000, 1, &error)!
+        decoder = opus_decoder_create(48000, 2, &error)!
     }
 
     deinit { opus_decoder_destroy(decoder) }
 
     func start() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-        try session.setActive(true)
-        route()                        // before the engine starts: a route change stops a running engine
-        try engine.inputNode.setVoiceProcessingEnabled(true)
-        try listen()
+        if playbackOnly {
+            try activatePlayback()
+        } else {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+            try session.setActive(true)
+            route()
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+            try listen()
+        }
         // iOS asks for her voice as fast as it plays: nothing to pace or wait for, and it carries on after a restart
         let source = AVAudioSourceNode(format: herFormat) { [weak self] silence, _, count, list in
-            let out = UnsafeMutableAudioBufferListPointer(list)[0].mData!.assumingMemoryBound(to: Float.self)
-            if (self?.fill(out, Int(count)) ?? 0) == 0 {
-                out.update(repeating: 0, count: Int(count))
-                silence.pointee = true
-            }
+            let buffers = UnsafeMutableAudioBufferListPointer(list)
+            let left = buffers[0].mData!.assumingMemoryBound(to: Float.self)
+            let right = buffers[1].mData!.assumingMemoryBound(to: Float.self)
+            silence.pointee = (self?.fill(left, right, Int(count)) ?? 0) == 0
             return noErr
         }
         self.source = source
@@ -57,41 +61,78 @@ final class Voice {
         // start it again. On his first iPhone call it stopped right away and both ways went silent.
         changes = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                          queue: nil) { [weak self] _ in self?.changed() }
+        if playbackOnly {
+            interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                object: session, queue: .main) { [weak self] note in
+                    let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    if type == AVAudioSession.InterruptionType.began.rawValue {
+                        self?.interrupted = true
+                    } else if type == AVAudioSession.InterruptionType.ended.rawValue,
+                       AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                        self?.interrupted = false
+                        if self?.paused == false { self?.resumePlayback() }
+                    }
+                }
+        }
+        engine.mainMixerNode.outputVolume = muted ? 0 : 1
         engine.prepare()
         try engine.start()
         running = true
     }
 
     private var changes: NSObjectProtocol?
+    private var interruptions: NSObjectProtocol?
+    private var interrupted = false
+    private var paused = false
     private let setup = DispatchQueue(label: "wife.voice")
 
     /// Taps the microphone in whatever format it has now (a Bluetooth headset records at a different rate).
     private func listen() throws {
         engine.inputNode.removeTap(onBus: 0)
         let input = engine.inputNode.outputFormat(forBus: 0)
-        try mic.reset(input)
+        try mic?.reset(input)
         engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in self?.heardHim(buffer) }
     }
 
     private func changed() {
         setup.async { [weak self] in                     // not inside the notification: tearing down there can deadlock
             guard let self, self.running else { return }
-            try? self.listen()
+            if !self.playbackOnly { try? self.listen() }
             self.resume()
         }
     }
 
     private func resume() {
-        guard running, !engine.isRunning else { return }
+        guard running, !paused, !interrupted, !engine.isRunning else { return }
         try? engine.start()
     }
 
     func stop() {
         running = false
         if let changes { NotificationCenter.default.removeObserver(changes) }
-        engine.inputNode.removeTap(onBus: 0)
+        if let interruptions { NotificationCenter.default.removeObserver(interruptions) }
+        if !playbackOnly { engine.inputNode.removeTap(onBus: 0) }
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func activatePlayback() throws {
+        let audio = AVAudioSession.sharedInstance()
+        try audio.setCategory(.playback, options: [.mixWithOthers])
+        try audio.setActive(true)
+    }
+
+    func pausePlayback() {
+        paused = true
+        engine.pause()
+    }
+
+    func resumePlayback() {
+        guard running, !interrupted else { return }
+        paused = false
+        try? activatePlayback()
+        resume()
     }
 
     /// A headset when there is one, else the loudspeaker or the earpiece as he chose.
@@ -106,10 +147,9 @@ final class Voice {
     // ── his microphone: 16 kHz, 20 ms frames ──
 
     private func heardHim(_ buffer: AVAudioPCMBuffer) {
-        guard !session.closed else { return }
+        guard !session.closed, let mic else { return }
         for frame in mic.encode(buffer) {
             session.sendAudio(frame)
-            micFrames += 1
         }
     }
 
@@ -118,24 +158,28 @@ final class Voice {
     func heard(_ seq: Int, _ frame: Data) {
         lock.lock()
         defer { lock.unlock() }
-        herIn += 1
         if next >= 0, (seq - next) & 0xFFFF >= 0x8000 { return }          // too late
+        if frames.count >= 32 { frames.removeAll(keepingCapacity: true) }
         if frames.isEmpty { firstAt = Date() }
         lastSeq = seq
         frames[seq] = frame
     }
 
     /// On the audio thread: as much of her voice as iOS asks for, or 0 while she is quiet.
-    private func fill(_ out: UnsafeMutablePointer<Float>, _ count: Int) -> Int {
+    private func fill(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ count: Int) -> Int {
         var done = 0
         while done < count {
             if decodedAt == decodedCount, !decodeNext() { break }
             let take = min(count - done, decodedCount - decodedAt)
-            decoded.withUnsafeBufferPointer { out.advanced(by: done).update(from: $0.baseAddress! + decodedAt, count: take) }
+            for i in 0..<take {
+                left[done + i] = decoded[2 * (decodedAt + i)]
+                right[done + i] = decoded[2 * (decodedAt + i) + 1]
+            }
             done += take
             decodedAt += take
         }
-        if done > 0 { out.advanced(by: done).update(repeating: 0, count: count - done) }
+        left.advanced(by: done).update(repeating: 0, count: count - done)
+        right.advanced(by: done).update(repeating: 0, count: count - done)
         return done
     }
 
@@ -173,12 +217,11 @@ final class Voice {
             guard let packet else { return opus_decode_float(decoder, nil, 0, pcm.baseAddress!, 960, 0) }
             return packet.withUnsafeBytes {
                 opus_decode_float(decoder, $0.bindMemory(to: UInt8.self).baseAddress, Int32(packet.count),
-                                  pcm.baseAddress!, Int32(pcm.count), 0)
+                                  pcm.baseAddress!, Int32(pcm.count / 2), 0)
             }
         }
         decodedCount = max(0, Int(n))
         decodedAt = 0
-        if packet != nil, n > 0 { herOut += 1 }
         return decodedCount > 0
     }
 }

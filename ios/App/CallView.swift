@@ -20,8 +20,10 @@ struct CallView: View {
             Text(said).font(.system(size: 16)).foregroundStyle(P.text).multilineTextAlignment(.center).lineLimit(5)
                 .padding(.horizontal, 32).frame(minHeight: 100)
             Spacer()
-            HStack(spacing: 36) {
+            HStack(spacing: 12) {
                 choice("desktopcomputer", "在电脑旁", wife.near) { wife.setNear(!wife.near) }
+                choice("moon", wife.sleeping ? "停下哄睡" : "哄睡", wife.sleeping, wife.toggleSleep)
+                choice("speaker.slash", wife.muted ? "打开声音" : "静音", wife.muted) { wife.muted.toggle() }
                 choice("speaker.wave.2.fill", "外放", wife.speaker) { wife.speaker.toggle() }
             }
             Button(action: wife.hangUp) {
@@ -30,7 +32,7 @@ struct CallView: View {
             }
             .padding(.top, 10)
             if !wife.note.isEmpty { Text(wife.note).font(.system(size: 12)).foregroundStyle(P.muted).padding(.horizontal) }
-            Text(wife.stats).font(.system(size: 10)).foregroundStyle(P.muted).padding(.bottom, 12)
+            Spacer().frame(height: 8)
         }
         .frame(maxWidth: .infinity)
         .background(P.window.ignoresSafeArea())

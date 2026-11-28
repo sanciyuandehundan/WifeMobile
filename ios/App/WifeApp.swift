@@ -20,6 +20,7 @@ struct WifeApp: App {
                 if wife.paired { ChatView() } else { PairingView() }
             }
             .environmentObject(wife)
+            .preferredColorScheme(.dark)
             .onAppear { wife.foreground() }
         }
         .onChange(of: phase) { now in
@@ -33,6 +34,7 @@ enum P {
     static let window = shade(0xFFF9F5, 0x221C1B), surface = shade(0xFFFFFF, 0x2C2422), text = shade(0x3E302C, 0xF4EAE5)
     static let muted = shade(0x9A857C, 0xB5A098), accent = shade(0xD9677C, 0xF29BA8), soft = shade(0xFDE7EA, 0x4A2D33)
     static let border = shade(0xF0DED5, 0x3E322F), danger = shade(0xC9473F, 0xF08A80)
+    static let nightLight = shade(0x8B533C, 0xE7BD8D)
 
     static func shade(_ day: UInt32, _ night: UInt32) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? color(night) : color(day) })

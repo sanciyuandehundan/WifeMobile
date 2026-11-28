@@ -39,21 +39,22 @@ Java_io_wife_mobile_voice_Opus_encode(JNIEnv *env, jclass, jlong handle, jshortA
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_io_wife_mobile_voice_Opus_decoder(JNIEnv *, jclass, jint rate) {
+Java_io_wife_mobile_voice_Opus_decoder(JNIEnv *, jclass, jint rate, jint channels) {
     int error = 0;
-    OpusDecoder *decoder = opus_decoder_create(rate, 1, &error);
+    OpusDecoder *decoder = opus_decoder_create(rate, channels, &error);
     return error == OPUS_OK ? reinterpret_cast<jlong>(decoder) : 0;
 }
 
 // A lost frame (packet == null) is filled in by the decoder.
 extern "C" JNIEXPORT jshortArray JNICALL
-Java_io_wife_mobile_voice_Opus_decode(JNIEnv *env, jclass, jlong handle, jbyteArray packet, jint samples) {
-    std::vector<opus_int16> pcm(samples);
+Java_io_wife_mobile_voice_Opus_decode(JNIEnv *env, jclass, jlong handle, jbyteArray packet, jint samples, jint channels) {
+    std::vector<opus_int16> pcm(samples * channels);
     jbyte *data = packet ? env->GetByteArrayElements(packet, nullptr) : nullptr;
     int n = opus_decode(reinterpret_cast<OpusDecoder *>(handle), reinterpret_cast<unsigned char *>(data),
                         packet ? env->GetArrayLength(packet) : 0, pcm.data(), samples, 0);
     if (data) env->ReleaseByteArrayElements(packet, data, JNI_ABORT);
     if (n < 0) n = 0;
+    n *= channels;
     jshortArray result = env->NewShortArray(n);
     env->SetShortArrayRegion(result, 0, n, pcm.data());
     return result;

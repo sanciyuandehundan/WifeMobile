@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 class LinkService : Service() {
     companion object {
         private const val HANG_UP = "hang_up"
+        private const val STOP_SLEEP = "stop_sleep"
         private var shown = 100
         @Volatile private var running: LinkService? = null
 
@@ -37,7 +38,8 @@ class LinkService : Service() {
         }
 
         /** Her words while Wife is not in front. */
-        fun notify(context: Context, her: String, text: String) {
+        fun notify(context: Context, her: String, text: String, quiet: Boolean) {
+            if (quiet) return
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel("her", "她的消息", NotificationManager.IMPORTANCE_HIGH))
             val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -68,21 +70,27 @@ class LinkService : Service() {
             Wife.hangUp()
             return START_STICKY
         }
+        if (intent?.action == STOP_SLEEP) {
+            if (Wife.screen.value.sleeping) Wife.toggleSleep()
+            return START_STICKY
+        }
         running = this
         foreground(Wife.screen.value.call)
         if (keeping == null) keeping = Wife.scope.launch { Wife.keepConnected() }
         if (showing == null) showing = Wife.scope.launch {
-            Wife.screen.map { text(it.call) to it.call }.distinctUntilChanged().collect { (text, inCall) ->
-                getSystemService(NotificationManager::class.java).notify(1, notice(text, inCall))
+            Wife.screen.map { Triple(it.connected, it.call, it.sleeping) }.distinctUntilChanged().collect { (_, inCall, _) ->
+                foreground(inCall)
             }
         }
         return START_STICKY
     }
 
     private fun foreground(inCall: Boolean) {
+        val sleeping = Wife.screen.value.sleeping
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, notice(text(inCall), inCall), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
-                                (if (inCall) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0))
+                                (if (inCall) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+                                (if (sleeping) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0))
         } else {
             startForeground(1, notice(text(inCall), inCall))
         }
@@ -99,6 +107,7 @@ class LinkService : Service() {
         val screen = Wife.screen.value
         return when {
             inCall -> "正在和${screen.her}通话"
+            screen.sleeping -> "她在哄你睡"
             screen.connected -> "和${screen.her}连着"
             else -> "现在连不上电脑，过一会儿再试"
         }
@@ -118,6 +127,11 @@ class LinkService : Service() {
             val hang = PendingIntent.getService(this, 1, Intent(this, LinkService::class.java).setAction(HANG_UP),
                                                 PendingIntent.FLAG_IMMUTABLE)
             builder.addAction(Notification.Action.Builder(null, "挂断", hang).build())
+        }
+        if (Wife.screen.value.sleeping) {
+            val stop = PendingIntent.getService(this, 2, Intent(this, LinkService::class.java).setAction(STOP_SLEEP),
+                                                PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(Notification.Action.Builder(null, "停下哄睡", stop).build())
         }
         return builder.build()
     }

@@ -14,11 +14,15 @@ struct ChatView: View {
     @State var picked: PhotosPickerItem?
     @State var settings = false
     @State var looking: Item?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var status: String {
-        if !wife.connected { return wife.connecting ? "正在连电脑…" : "连不上电脑" }
-        if wife.awake == false { return "电脑上的她在休息" }
-        return wife.away ? "在线 · 你不在电脑前" : "在线"
+        if !wife.connected { return wife.connecting ? "正在连她…" : "没连上电脑" }
+        if wife.awake == false { return "她在休息" }
+        if wife.sleeping { return "哄睡中" }
+        if !wife.typing.isEmpty { return "她正在回复" }
+        return "和她连着"
     }
 
     var body: some View {
@@ -26,11 +30,12 @@ struct ChatView: View {
             header
             conversation
                 .fullScreenCover(item: $looking) { item in PhotoView(image: wife.chat.picture(item.id)) }
-            bar
+                .safeAreaInset(edge: .bottom, spacing: 0) { dock }
                 .fullScreenCover(isPresented: $camera) { Camera { wife.sendPhoto($0) }.ignoresSafeArea() }
         }
         .background(P.window.ignoresSafeArea())
         .overlay { if recorder.recording { RecordingBadge(recorder: recorder) } }
+        .onChange(of: recorder.recording) { wife.recordingBedtime($0) }
         .sheet(isPresented: $settings) { SettingsView() }
         .fullScreenCover(isPresented: Binding(get: { wife.inCall }, set: { _ in })) { CallView() }
         .onChange(of: picked) { item in
@@ -49,16 +54,19 @@ struct ChatView: View {
             Avatar(name: wife.her)
             VStack(alignment: .leading, spacing: 1) {
                 Text(wife.her).font(.system(size: 17, weight: .bold)).foregroundStyle(P.text)
-                Text(status).font(.system(size: 12)).foregroundStyle(P.muted)
+                Label(status, systemImage: wife.sleeping ? "moon.fill" : "circle.fill")
+                    .font(.footnote).foregroundStyle(wife.sleeping ? P.nightLight : P.muted)
             }
             Spacer()
             Button(action: wife.call) {
                 Image(systemName: "phone.fill").font(.system(size: 17)).foregroundStyle(P.accent)
-                    .frame(width: 40, height: 40).background(P.soft).clipShape(Circle())
+                    .frame(width: 44, height: 44).background(P.soft).clipShape(Circle())
             }
+            .accessibilityLabel("通话")
             Button { settings = true } label: {
-                Image(systemName: "gearshape").font(.system(size: 18)).foregroundStyle(P.muted).frame(width: 40, height: 40)
+                Image(systemName: "gearshape").font(.system(size: 18)).foregroundStyle(P.muted).frame(width: 44, height: 44)
             }
+            .accessibilityLabel("设置")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -85,47 +93,89 @@ struct ChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onAppear { reader.scrollTo("end", anchor: .bottom) }
-            .onChange(of: wife.items.count) { _ in withAnimation { reader.scrollTo("end", anchor: .bottom) } }
+            .onChange(of: wife.items.count) { _ in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { reader.scrollTo("end", anchor: .bottom) }
+            }
             .onChange(of: wife.typing) { _ in reader.scrollTo("end", anchor: .bottom) }
         }
     }
 
-    var bar: some View {
-        HStack(spacing: 8) {
-            Button { speaking.toggle() } label: {
-                Image(systemName: speaking ? "keyboard" : "mic").font(.system(size: 19)).foregroundStyle(P.text)
-                    .frame(width: 36, height: 40)
+    @ViewBuilder var dock: some View {
+        if #available(iOS 26.0, *), !reduceTransparency {
+            GlassEffectContainer(spacing: 4) {
+                VStack(spacing: 8) {
+                    quickActions.glassEffect(.regular, in: Capsule())
+                    bar.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 25))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
             }
+        } else {
+            VStack(spacing: 8) {
+                quickActions.background(P.surface, in: Capsule()).overlay(Capsule().strokeBorder(P.border))
+                bar.background(P.surface, in: RoundedRectangle(cornerRadius: 25))
+                    .overlay(RoundedRectangle(cornerRadius: 25).strokeBorder(P.border))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+        }
+    }
+
+    var quickActions: some View {
+        HStack(spacing: 2) {
+            quick(speaking ? "打字" : "说话", speaking ? "keyboard" : "mic", speaking) { speaking.toggle() }
+            quick(wife.sleeping ? "停下哄睡" : "哄睡", wife.sleeping ? "moon.fill" : "moon", wife.sleeping) {
+                wife.toggleSleep()
+            }
+            quick(wife.muted ? "打开声音" : "静音", wife.muted ? "speaker.slash.fill" : "speaker.wave.2", wife.muted) {
+                wife.muted.toggle()
+            }
+        }
+        .padding(4)
+    }
+
+    func quick(_ title: String, _ icon: String, _ selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .foregroundStyle(selected ? P.nightLight : P.text)
+                .background(selected ? P.soft : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    var bar: some View {
+        HStack(spacing: 4) {
             if speaking {
                 HoldToTalk(recorder: recorder, title: "按住 说话", sent: { wife.sendVoice($0, ms: $1) },
                            failed: { wife.note = $0 })
             } else {
-                TextField("发消息", text: $typed)
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(P.surface).clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(P.border))
+                TextField("和她说说话", text: $typed)
+                    .padding(.horizontal, 12).frame(minHeight: 44)
                     .submitLabel(.send)
                     .onSubmit(send)
             }
             if !speaking, !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: send) {
                     Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold)).foregroundStyle(.white)
-                        .frame(width: 36, height: 36).background(P.accent).clipShape(Circle())
+                        .frame(width: 44, height: 44).background(P.soft).clipShape(Circle())
                 }
-            } else {
+                .accessibilityLabel("发送")
+            } else if !speaking {
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     Button { camera = true } label: {
-                        Image(systemName: "camera").font(.system(size: 19)).foregroundStyle(P.text).frame(width: 34, height: 40)
+                        Image(systemName: "camera").font(.system(size: 19)).foregroundStyle(P.muted).frame(width: 44, height: 44)
                     }
+                    .accessibilityLabel("拍照")
                 }
                 PhotosPicker(selection: $picked, matching: .images) {
-                    Image(systemName: "photo").font(.system(size: 19)).foregroundStyle(P.text).frame(width: 34, height: 40)
+                    Image(systemName: "photo").font(.system(size: 19)).foregroundStyle(P.muted).frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("选照片")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .overlay(alignment: .top) { Rectangle().fill(P.border).frame(height: 0.5) }
+        .padding(5)
     }
 
     func send() {
@@ -272,7 +322,7 @@ struct HoldToTalk: View {
         Text(recorder.recording ? (cancelling ? "松开手指，取消" : "松开 发送") : title)
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(recorder.recording ? .white : P.text)
-            .frame(maxWidth: .infinity, minHeight: 42)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(recorder.recording ? (cancelling ? P.danger : P.accent) : P.surface)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(P.border))
@@ -296,7 +346,7 @@ struct HoldToTalk: View {
             do {
                 try recorder.start()
             } catch {
-                failed("麦克风打不开：\(error.localizedDescription)")
+                failed("麦克风没打开，再试一次")
             }
         case .undetermined:
             AVAudioSession.sharedInstance().requestRecordPermission { _ in }

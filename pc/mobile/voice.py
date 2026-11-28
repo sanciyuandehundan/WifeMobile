@@ -97,23 +97,31 @@ class MicIn:
 
 
 class VoiceOut:
-    """Her PCM from Wife (any rate) → 48 kHz mono → Opus, paced in real time. ``played(stream_id)`` fires when the
+    """Her PCM from Wife (any rate) → 48 kHz → Opus, paced in real time. ``played(stream_id)`` fires when the
     phone should have finished playing a stream."""
 
-    def __init__(self, send_frame, played) -> None:
+    def __init__(self, send_frame, played, channels=1) -> None:
         self._send, self._played = send_frame, played
+        self.channels = channels
+        self._frame_bytes = FRAME * 2 * channels
+        self._layout = "stereo" if channels == 2 else "mono"
         self._encoder = av.CodecContext.create("libopus", "w")
-        self._encoder.sample_rate, self._encoder.layout, self._encoder.format = RATE, "mono", "s16"
-        self._encoder.bit_rate = 32000
+        self._encoder.sample_rate, self._encoder.layout, self._encoder.format = RATE, self._layout, "s16"
+        self._encoder.bit_rate = 64000 if channels == 2 else 32000
         self._pts = 0
         self._pcm = bytearray()
         self._streams: dict[int, tuple[soxr.ResampleStream, int]] = {}
         self._ends: list[tuple[int, int]] = []        # (byte position in everything queued, stream id)
         self._queued = self._sent = 0
         self.pending: set[int] = set()
+        self.bed_sid = None
+        self._bed = bytearray()
+        self._bed_primed = False
+        self._bed_share = 0.
+        self._duck = 1.0
 
     def start(self, stream_id: int, rate: int, channels: int = 1) -> None:
-        self._streams[stream_id] = (soxr.ResampleStream(rate, RATE, 1, dtype="int16"), channels)
+        self._streams[stream_id] = (soxr.ResampleStream(rate, RATE, self.channels, dtype="int16"), channels)
         self.pending.add(stream_id)
 
     def chunk(self, stream_id: int, data: bytes) -> None:
@@ -121,16 +129,43 @@ class VoiceOut:
         if entry is None:
             return
         samples = np.frombuffer(data[:len(data) // 2 * 2], dtype=np.int16)
-        if entry[1] > 1:
-            samples = samples[:len(samples) // entry[1] * entry[1]].reshape(-1, entry[1]).mean(axis=1).astype(np.int16)
-        self._queue(entry[0].resample_chunk(samples).tobytes())
+        samples = samples.reshape(-1, entry[1])
+        if entry[1] > self.channels:
+            samples = samples.mean(axis=1, keepdims=True).astype(np.int16)
+        elif entry[1] < self.channels:
+            samples = np.repeat(samples, self.channels, axis=1)
+        pcm = entry[0].resample_chunk(samples).tobytes()
+        if stream_id == self.bed_sid:
+            self._bed.extend(pcm)
+            # Drop old ambience instead of playing it late after a stall.
+            if len(self._bed) > 16 * self._frame_bytes:
+                del self._bed[:(len(self._bed) // self._frame_bytes - 6) * self._frame_bytes]
+        else:
+            self._queue(pcm)
+
+    def start_bed(self, sid, rate, channels, share):
+        if self.bed_sid is not None:
+            self._streams.pop(self.bed_sid, None)
+        self._bed.clear()
+        self._bed_primed = False
+        self._bed_share = share
+        self._duck = 1.
+        self.start(sid, rate, channels)
+        self.pending.discard(sid)
+        self.bed_sid = sid
+
+    def end_bed(self, sid):
+        resample, _ = self._streams.pop(sid)
+        self._bed.extend(resample.resample_chunk(np.empty((0, self.channels), dtype=np.int16), last=True).tobytes())
+        self.bed_sid = None
+        return len(self._bed) / (RATE * self.channels * 2)
 
     def end(self, stream_id: int) -> None:
         entry = self._streams.pop(stream_id, None)
         if entry is None:
             return
-        self._queue(entry[0].resample_chunk(np.zeros(0, dtype=np.int16), last=True).tobytes())
-        self._queue(bytes(2 * FRAME))                   # 20 ms of quiet pushes the last frame out of the encoder
+        self._queue(entry[0].resample_chunk(np.empty((0, self.channels), dtype=np.int16), last=True).tobytes())
+        self._queue(bytes(self._frame_bytes))            # push the last frame out of the encoder
         self._ends.append((self._queued, stream_id))
 
     def cancel(self, stream_id: int) -> None:
@@ -147,7 +182,7 @@ class VoiceOut:
 
     def _encode(self, pcm: bytes) -> None:
         frame = av.AudioFrame.from_ndarray(np.frombuffer(pcm, dtype=np.int16).reshape(1, -1), format="s16",
-                                           layout="mono")
+                                           layout=self._layout)
         frame.sample_rate, frame.pts = RATE, self._pts
         self._pts += FRAME
         for packet in self._encoder.encode(frame):
@@ -155,13 +190,32 @@ class VoiceOut:
 
     async def run(self) -> None:
         clock = time.monotonic()
+        size = self._frame_bytes
         while True:
-            whole = len(self._pcm) >= 2 * FRAME
-            if whole or (self._pcm and not self._streams):
-                pcm = bytes(self._pcm[:2 * FRAME])
-                del self._pcm[:2 * FRAME]
+            whole = len(self._pcm) >= size
+            speaking = whole or bool(self._pcm and not self.pending)
+            if len(self._bed) >= 5 * size:
+                self._bed_primed = True
+            bed = bool(self._bed) and (self._bed_primed or self.bed_sid is None)
+            if speaking or bed:
+                pcm = bytes(self._pcm[:size]) if speaking else b""
+                del self._pcm[:len(pcm)]
                 self._sent += len(pcm)
-                self._encode(pcm.ljust(2 * FRAME, b"\0"))
+                pcm = pcm.ljust(size, b"\0")
+                if bed:
+                    # Speech and ambience are limited at the source. Reserve their shares again when summing.
+                    background = bytes(self._bed[:size]).ljust(size, b"\0")
+                    del self._bed[:size]
+                    target = .22 if speaking else 1.
+                    step = .02 / (.16 if speaking else 1.05)
+                    end = min(self._duck + step, max(self._duck - step, target))
+                    ramp = np.linspace(self._duck, end, FRAME, dtype=np.float32)[:, None]
+                    self._duck = end
+                    voice = np.frombuffer(pcm, dtype="<i2").reshape(-1, self.channels)
+                    quiet = np.frombuffer(background, dtype="<i2").reshape(-1, self.channels)
+                    mixed = voice * (1. - self._bed_share) + quiet * ramp
+                    pcm = np.clip(mixed, -32768, 32767).astype("<i2").tobytes()
+                self._encode(pcm)
                 while self._ends and self._ends[0][0] <= self._sent:
                     sid = self._ends.pop(0)[1]
                     asyncio.get_running_loop().call_later(TAIL, self._finished, sid)

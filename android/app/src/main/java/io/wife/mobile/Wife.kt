@@ -1,14 +1,19 @@
 package io.wife.mobile
 
 import android.content.ContentResolver
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.AudioManager
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
+import androidx.core.content.ContextCompat
 import io.wife.mobile.brain.Offline
 import io.wife.mobile.link.Crypto
 import io.wife.mobile.link.Keep
@@ -41,6 +46,9 @@ data class Screen(
     val connecting: Boolean = false,
     val awake: Boolean? = null,           // is she awake on the computer
     val away: Boolean = false,            // has he left the computer (WifeBody's presence)
+    val sleepAvailable: Boolean = false,
+    val sleeping: Boolean = false,
+    val muted: Boolean = false,
     val items: List<Item> = emptyList(),
     val typing: String = "",              // her reply as she writes it
     val call: Boolean = false,
@@ -50,7 +58,6 @@ data class Screen(
     val voiceprints: Int = 0,
     val enrolling: String = "",           // what the computer said about the last voiceprint recording
     val note: String = "",
-    val stats: String = "",
     val offline: String = "",             // her brain on the phone: what state it is in
     val thinking: Boolean = false,
 )
@@ -68,12 +75,21 @@ object Wife {
     @Volatile var session: Session? = null
     @Volatile var front = false
     @Volatile private var voice: Voice? = null
+    @Volatile private var bedtime: Voice? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var speech: TextToSpeech? = null
     @Volatile private var lastVoiceSent = 0L
 
     fun start(context: Context) {
         app = context.applicationContext
+        ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (bedtime == null) return
+                session?.message(JSONObject().put("type", "sleep").put("on", false))
+                stopBedtime()
+                note("耳机断开，哄睡停下了")
+            }
+        }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
         keep = Vault(File(context.filesDir, "link.bin"))
         link = Link(keep).apply { onHere = { refresh() } }
         // inside the app's own storage: Android wipes an Android/data folder it didn't create (it took 4.7 GB with it)
@@ -120,7 +136,7 @@ object Wife {
             screen.update { it.copy(connecting = true) }
             val made = link.dial(if (front || screen.value.call) 5 else 45) { session ->
                 session.onMessage = ::heard
-                session.onAudio = { seq, frame -> voice?.heard(seq, frame) }
+                session.onAudio = { seq, frame -> (voice ?: bedtime)?.heard(seq, frame) }
             }
             if (made == null) {
                 screen.update { it.copy(connecting = false, connected = false, note = if (front) unreachable() else it.note) }
@@ -131,19 +147,16 @@ object Wife {
             wait = 2000
             session = made
             screen.update { it.copy(connecting = false, connected = true, note = "") }
-            made.message(JSONObject().put("type", "hello").put("app", if (front) "open" else "standby"))
-            var ticks = 0
+            made.message(hello(front))
             while (!made.closed) {
                 made.tick()
                 delay(100)
-                if (++ticks % 10 == 0) voice?.let { v ->
-                    screen.update { it.copy(stats = "发出 ${made.sent} 个包 · 收到 ${made.got} 个") }
-                }
             }
             session = null
             link.session = null
             if (screen.value.call) stopCall(tell = false)
-            screen.update { it.copy(connected = false, typing = "") }
+            stopBedtime()
+            screen.update { it.copy(connected = false, sleepAvailable = false, typing = "") }
         }
     }
 
@@ -153,7 +166,7 @@ object Wife {
         session?.let { s ->
             s.pingEvery = if (on || screen.value.call) 5000 else 45000
             s.message(JSONObject().put("type", "pace").put("ping", s.pingEvery / 1000))
-            s.message(JSONObject().put("type", "hello").put("app", if (on) "open" else "standby"))
+            s.message(hello(on))
         }
         if (on) {
             LinkService.quiet(app)
@@ -164,6 +177,9 @@ object Wife {
 
     fun connectNow() = wake.trySend(Unit)
 
+    private fun hello(open: Boolean) =
+        JSONObject().put("type", "hello").put("app", if (open) "open" else "standby").put("sleep", true)
+
     // ── what the computer says ──
 
     private fun heard(message: JSONObject) {
@@ -171,10 +187,15 @@ object Wife {
             "state" -> {
                 screen.update {
                     it.copy(awake = message.optBoolean("awake"), away = message.optBoolean("away"),
+                            sleepAvailable = message.optBoolean("sleep"),
                             voiceprints = message.optInt("voiceprint", it.voiceprints),
                             her = message.optString("name").ifEmpty { it.her })
                 }
                 if (message.optBoolean("awake")) resend()
+            }
+            "sleep" -> {
+                if (message.optBoolean("on")) startBedtime() else stopBedtime()
+                if (message.has("note")) note(message.optString("note"))
             }
             "her" -> herSaid(message)
             "heard" -> {
@@ -210,8 +231,9 @@ object Wife {
         session?.message(JSONObject().put("type", "got").put("ids", JSONArray().put(id)))
         screen.update { it.copy(typing = "") }
         shown()
-        if (!front && new) LinkService.notify(app, screen.value.her, if (message.has("link")) "给你看这个：$text" else text)
-        else if (front && voice != null && !screen.value.call &&
+        if (!front && new) LinkService.notify(app, screen.value.her, if (message.has("link")) "给你看这个：$text" else text,
+                                              screen.value.sleeping || screen.value.muted)
+        else if (front && voice != null && !screen.value.call && !screen.value.sleeping && !screen.value.muted &&
                  (screen.value.voiceReplies || System.currentTimeMillis() - lastVoiceSent < 120_000)) {
             Player.play(id, voice, 48000)                             // he spoke to her, or wants her voice: it plays
         }
@@ -282,12 +304,53 @@ object Wife {
 
     fun play(item: Item) {
         if (Player.playing.value == item.id) return Player.stop()
+        if (screen.value.sleeping || screen.value.muted) return
         chat.voice(item.id)?.let { Player.play(item.id, it, if (item.his) 16000 else 48000) }
+    }
+
+    fun mute() {
+        val muted = !screen.value.muted
+        screen.update { it.copy(muted = muted) }
+        voice?.muted = muted
+        bedtime?.muted = muted
+        if (muted) {
+            Player.stop()
+            speech?.stop()
+        }
+    }
+
+    fun toggleSleep() {
+        val s = session
+        val state = screen.value
+        if (s == null || state.awake != true) return note("先连上电脑上的她")
+        if (!state.sleepAvailable) return note("电脑上的 Wife 还没更新到哄睡版本")
+        note("")
+        s.message(JSONObject().put("type", "sleep").put("on", !state.sleeping))
+    }
+
+    private fun startBedtime() {
+        val s = session ?: return
+        if (screen.value.sleeping) return
+        if (!screen.value.call) {
+            Player.stop()
+            speech?.stop()
+            val audio = Voice(app, s, playbackOnly = true).also { it.muted = screen.value.muted }
+            bedtime = audio
+            audio.start()
+        }
+        screen.update { it.copy(sleeping = true, note = "") }
+    }
+
+    private fun stopBedtime() {
+        bedtime?.stop()
+        bedtime = null
+        screen.update { it.copy(sleeping = false) }
     }
 
     // ── a call (the microphone permission is granted) ──
 
     fun call(context: Context) {
+        if (screen.value.sleeping) return note("先停下哄睡，再打电话")
         val s = session ?: run {
             note("还没连上电脑，连上了再打")
             connectNow()
@@ -295,7 +358,7 @@ object Wife {
         }
         Player.stop()
         LinkService.calling(context, true)                             // Android lets the service use the microphone
-        val v = Voice(context, s).also { it.speaker = screen.value.speaker }
+        val v = Voice(context, s).also { it.speaker = screen.value.speaker; it.muted = screen.value.muted }
         voice = v
         v.start()
         s.pingEvery = 5000
@@ -310,7 +373,7 @@ object Wife {
         voice?.stop()
         voice = null
         LinkService.calling(app, false)
-        screen.update { it.copy(call = false, stats = "") }
+        screen.update { it.copy(call = false, sleeping = false) }
     }
 
     fun near(near: Boolean) {
@@ -347,7 +410,7 @@ object Wife {
             if (reply.isNotEmpty()) {
                 chat.add(Item(newId(), false, System.currentTimeMillis(), "text", reply, phone = true))
                 shown()
-                speech?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "her")
+                if (!screen.value.muted) speech?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "her")
             }
         }
     }
@@ -380,13 +443,6 @@ object Wife {
     }
 
     private fun unreachable(): String {
-        val here = link.here()
-        val away = here.optJSONArray("away")?.length() ?: 0
-        return when {
-            away == 0 -> "连不上电脑。电脑没有外出用的地址（没有 IPv6），只能在同一个 WiFi 里连。"
-            here.optString("find") == "pair" -> "连不上电脑。家里的地址可能变了：回家连上 WiFi 后重新扫码配对。"
-            here.optString("find") == "dht" -> "连不上电脑，在 BT 网络里也没查到它。电脑要开着，手机端程序要在运行。"
-            else -> "连不上电脑。家里的地址可能变了，回家连上 WiFi 就会更新；也可能电脑没开、手机端程序没在运行。"
-        } + if (offline.awake) "" else " 也可以在设置里叫醒手机上的她。"
+        return if (offline.awake) "" else "确认电脑上的 Wife 开着，再连一次。"
     }
 }

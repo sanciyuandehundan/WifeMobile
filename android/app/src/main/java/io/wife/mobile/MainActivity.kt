@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,7 +23,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,7 +59,6 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -105,12 +104,10 @@ class App : Application() {
     }
 }
 
-/** Cream and rose by day, cocoa and candlelight at night: the same colours as Wife's windows on the computer. */
+/** Cocoa and candlelight, without a bright white surface in bed. */
 private data class Palette(val window: Color, val surface: Color, val text: Color, val muted: Color, val accent: Color,
                            val soft: Color, val border: Color, val danger: Color)
 
-private val Day = Palette(Color(0xFFFFF9F5), Color(0xFFFFFFFF), Color(0xFF3E302C), Color(0xFF9A857C), Color(0xFFD9677C),
-                          Color(0xFFFDE7EA), Color(0xFFF0DED5), Color(0xFFC9473F))
 private val Night = Palette(Color(0xFF221C1B), Color(0xFF2C2422), Color(0xFFF4EAE5), Color(0xFFB5A098), Color(0xFFF29BA8),
                             Color(0xFF4A2D33), Color(0xFF3E322F), Color(0xFFF08A80))
 
@@ -193,7 +190,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
             registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -212,12 +210,9 @@ class MainActivity : ComponentActivity() {
             microphone = { granted(Manifest.permission.RECORD_AUDIO).also { if (!it) withMicrophone {} } },
         )
         setContent {
-            val palette = if (isSystemInDarkTheme()) Night else Day
-            val scheme = if (isSystemInDarkTheme()) darkColorScheme(primary = palette.accent, background = palette.window)
-                         else lightColorScheme(primary = palette.accent, background = palette.window)
-            MaterialTheme(colorScheme = scheme) {
+            MaterialTheme(colorScheme = darkColorScheme(primary = Night.accent, background = Night.window)) {
                 val screen by Wife.screen.collectAsState()
-                Root(screen, palette, actions)
+                Root(screen, Night, actions)
             }
         }
     }
@@ -256,11 +251,12 @@ private fun Root(screen: Screen, p: Palette, a: Actions) {
 }
 
 private fun status(screen: Screen): String = when {
-    !screen.connected && screen.connecting -> "正在连电脑…"
-    !screen.connected -> "连不上电脑" + if (Wife.offline.awake) " · 手机上的她醒着" else ""
-    screen.awake == false -> "电脑上的她在休息"
-    screen.away -> "在线 · 你不在电脑前"
-    else -> "在线"
+    !screen.connected && screen.connecting -> "正在连她…"
+    !screen.connected -> if (Wife.offline.awake) "她在这部手机上" else "没连上电脑"
+    screen.awake == false -> "她在休息"
+    screen.sleeping -> "哄睡中"
+    screen.typing.isNotEmpty() -> "她正在回复"
+    else -> "和她连着"
 }
 
 // ── talking with her ──
@@ -283,20 +279,6 @@ private fun ChatPage(screen: Screen, p: Palette, a: Actions, settings: () -> Uni
                 Glyph("⚙", null, p.muted, onClick = settings)
             }
             Rule(p)
-            var running by remember { mutableStateOf(a.running()) }
-            LaunchedEffect(Unit) {                           // he may come back from the system's battery settings
-                while (true) {
-                    running = a.running()
-                    delay(3000)
-                }
-            }
-            if (!running) Row(Modifier.fillMaxWidth().background(p.soft).clickable(onClick = a.keepRunning)
-                                  .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("还没允许 Wife 在后台一直运行：你离开电脑时，她找你的话可能弹不出来", color = p.accent, fontSize = 12.sp,
-                     modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
-                Text("去允许", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            }
             val list = rememberLazyListState()
             val count = screen.items.size + (if (screen.typing.isNotEmpty()) 1 else 0) + (if (screen.note.isNotEmpty()) 1 else 0)
             LaunchedEffect(count, screen.typing) { if (count > 0) list.animateScrollToItem(count - 1) }
@@ -320,7 +302,6 @@ private fun ChatPage(screen: Screen, p: Palette, a: Actions, settings: () -> Uni
                          modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp))
                 }
             }
-            Rule(p)
             Bar(screen, p, a, recorder) { recording = it }
         }
         if (recording) RecordingBadge(recorder, p, Modifier.align(Alignment.Center))
@@ -332,30 +313,46 @@ private fun Bar(screen: Screen, p: Palette, a: Actions, recorder: Recorder, hold
     var speaking by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
     val send = { Wife.type(typed); typed = "" }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Glyph(if (speaking) "⌨" else "🎙", null) { speaking = !speaking }
-        Spacer(Modifier.width(6.dp))
-        Box(Modifier.weight(1f)) {
-            if (speaking) {
-                HoldToTalk("按住 说话", p, recorder, permitted = a.microphone, sent = { recording, ms -> Wife.sendVoice(recording, ms) },
-                           holding = holding)
-            } else {
-                OutlinedTextField(value = typed, onValueChange = { typed = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                                  placeholder = { Text(if (screen.thinking) "她在想…" else "发消息") },
-                                  shape = RoundedCornerShape(12.dp),
-                                  keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                  keyboardActions = KeyboardActions(onSend = { send() }),
-                                  colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.border,
-                                                                            focusedTextColor = p.text, unfocusedTextColor = p.text))
+    val pill = RoundedCornerShape(26.dp)
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Row(Modifier.fillMaxWidth().clip(pill).background(p.surface).border(1.dp, p.border, pill).padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            DockButton(if (speaking) "打字" else "说话", speaking, p, Modifier.weight(1f)) { speaking = !speaking }
+            DockButton(if (screen.sleeping) "停下哄睡" else "哄睡", screen.sleeping, p, Modifier.weight(1f), Wife::toggleSleep)
+            DockButton(if (screen.muted) "打开声音" else "静音", screen.muted, p, Modifier.weight(1f), Wife::mute)
+        }
+        Row(Modifier.fillMaxWidth().clip(pill).background(p.surface).border(1.dp, p.border, pill).padding(5.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                if (speaking) {
+                    HoldToTalk("按住 说话", p, recorder, permitted = a.microphone, sent = Wife::sendVoice, holding = holding)
+                } else {
+                    OutlinedTextField(value = typed, onValueChange = { typed = it }, modifier = Modifier.fillMaxWidth(),
+                                      singleLine = true, placeholder = { Text(if (screen.thinking) "她在想…" else "和她说说话") },
+                                      shape = pill, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                      keyboardActions = KeyboardActions(onSend = { send() }),
+                                      colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.border,
+                                                                                focusedTextColor = p.text, unfocusedTextColor = p.text))
+                }
+            }
+            if (!speaking) {
+                Spacer(Modifier.width(6.dp))
+                if (typed.isNotBlank()) {
+                    Glyph("↑", p.soft, p.text) { send() }
+                } else {
+                    Glyph("📷", null, onClick = a.photo)
+                    Glyph("🖼", null, onClick = a.gallery)
+                }
             }
         }
-        Spacer(Modifier.width(6.dp))
-        if (!speaking && typed.isNotBlank()) {
-            Glyph("↑", p.accent, Color.White) { send() }
-        } else {
-            Glyph("📷", null, onClick = a.photo)
-            Glyph("🖼", null, onClick = a.gallery)
-        }
+    }
+}
+
+@Composable
+private fun DockButton(title: String, on: Boolean, p: Palette, modifier: Modifier, action: () -> Unit) {
+    Box(modifier.heightIn(min = 48.dp).clip(CircleShape).background(if (on) p.soft else p.surface)
+        .clickable(onClick = action), contentAlignment = Alignment.Center) {
+        Text(title, color = if (on) Color(0xFFE7BD8D) else p.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -515,8 +512,10 @@ private fun CallPage(screen: Screen, p: Palette) {
         Text(said, color = p.text, fontSize = 16.sp, textAlign = TextAlign.Center, maxLines = 5,
              modifier = Modifier.heightIn(min = 100.dp))
         Spacer(Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(36.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Choice("💻", "在电脑旁", screen.near, p) { Wife.near(!screen.near) }
+            Choice("☾", if (screen.sleeping) "停下哄睡" else "哄睡", screen.sleeping, p, Wife::toggleSleep)
+            Choice("🔇", if (screen.muted) "开声音" else "静音", screen.muted, p, Wife::mute)
             Choice("🔊", "外放", screen.speaker, p) { Wife.speaker(!screen.speaker) }
         }
         Spacer(Modifier.height(20.dp))
@@ -524,7 +523,7 @@ private fun CallPage(screen: Screen, p: Palette) {
             Text("挂断", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
         if (screen.note.isNotEmpty()) Text(screen.note, color = p.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-        Text(screen.stats, color = p.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 12.dp))
+        Spacer(Modifier.height(12.dp))
     }
 }
 
@@ -543,6 +542,7 @@ private fun Choice(glyph: String, title: String, on: Boolean, p: Palette, flip: 
 @Composable
 private fun SettingsPage(screen: Screen, p: Palette, a: Actions, open: (String) -> Unit, back: () -> Unit) {
     var clearing by remember { mutableStateOf(false) }
+    var offline by remember { mutableStateOf(false) }
     var running by remember { mutableStateOf(a.running()) }
     LaunchedEffect(Unit) {                                   // he may come back from the system's battery settings
         while (true) {
@@ -596,7 +596,8 @@ private fun SettingsPage(screen: Screen, p: Palette, a: Actions, open: (String) 
             TextButton(onClick = a.autostart) { Text("打开自启动设置", color = p.accent) }
         }
         Spacer(Modifier.height(12.dp))
-        Offline(screen, p, a.brain)
+        TextButton(onClick = { offline = !offline }) { Text("连不上电脑时", color = p.accent) }
+        if (offline) Offline(screen, p, a.brain)
         Spacer(Modifier.height(24.dp))
     }
     if (clearing) {
@@ -697,7 +698,7 @@ private fun Avatar(name: String, p: Palette, size: Dp) {
 
 @Composable
 private fun Glyph(text: String, background: Color?, color: Color = Color.Unspecified, onClick: () -> Unit) {
-    Box(Modifier.size(40.dp).clip(CircleShape).then(if (background != null) Modifier.background(background) else Modifier)
+    Box(Modifier.size(48.dp).clip(CircleShape).then(if (background != null) Modifier.background(background) else Modifier)
             .clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         Text(text, color = color, fontSize = 18.sp)
     }

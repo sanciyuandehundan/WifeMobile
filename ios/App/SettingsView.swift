@@ -26,7 +26,7 @@ struct SettingsView: View {
                         Toggle(isOn: $wife.voiceReplies) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("她总是用语音回").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("打字或发照片给她时，她也用自己的声音回，收到就放出来。关掉时，只有你发语音她才用声音回。")
+                                Text("打字时也能听见她。哄睡时，她会自动放轻声音。")
                                     .font(.system(size: 12)).foregroundStyle(P.muted)
                             }
                         }
@@ -57,12 +57,12 @@ struct SettingsView: View {
                         Toggle(isOn: $wife.stayConnected) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("在后台一直连着").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("切到后台也和电脑连着，她的话马上弹出来。为了让 iOS 不停下 Wife，后台一直放着没有声音的音频（不打断你听歌），会多耗电。手动划掉 Wife 或重启手机后，要再打开一次。")
+                                Text("锁屏后也能收她的消息，会多用一点电。哄睡播放不受这个开关影响。")
                                     .font(.system(size: 12)).foregroundStyle(P.muted)
                             }
                         }
                         .tint(P.accent)
-                        Text("关掉时，她的话先存在电脑上：你打开 Wife，或者 iOS 在后台叫醒它的时候收到，什么时候叫醒由 iOS 决定。Wife 不经过第三方，所以不用苹果的推送服务。")
+                        Text("关闭后，打开 Wife 就能看到她留给你的消息。")
                             .font(.system(size: 12)).foregroundStyle(P.muted)
                     }
                 }
@@ -107,7 +107,7 @@ struct VoiceprintView: View {
                         wife.enroll(recording)
                         index += 1
                     }, failed: { wife.enrolling = $0 })
-                    .disabled(!wife.connected)
+                    .disabled(!wife.connected || wife.sleeping)
                 } else {
                     Card {
                         Text("录好了。以后手机传来的声音，电脑都会对一下是不是你。").font(.system(size: 17)).foregroundStyle(P.text)

@@ -6,8 +6,10 @@ object Opus {
 
     @JvmStatic external fun encoder(rate: Int, bitrate: Int, voice: Boolean): Long
     @JvmStatic external fun encode(handle: Long, pcm: ShortArray): ByteArray?
-    @JvmStatic external fun decoder(rate: Int): Long
+    fun decoder(rate: Int) = decoder(rate, 1)
+    @JvmStatic external fun decoder(rate: Int, channels: Int): Long
     /** ``packet`` null: a lost frame, filled in by the decoder. */
-    @JvmStatic external fun decode(handle: Long, packet: ByteArray?, samples: Int): ShortArray
+    fun decode(handle: Long, packet: ByteArray?, samples: Int) = decode(handle, packet, samples, 1)
+    @JvmStatic external fun decode(handle: Long, packet: ByteArray?, samples: Int, channels: Int): ShortArray
     @JvmStatic external fun free(handle: Long, encoder: Boolean)
 }

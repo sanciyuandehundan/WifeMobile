@@ -5,6 +5,7 @@ import io
 import wave
 from types import SimpleNamespace as NS
 
+import av
 import numpy as np
 import pytest
 
@@ -26,13 +27,19 @@ def clip(seconds: float = 0.5, rate: int = 32000) -> bytes:
 class Wife:
     def __init__(self) -> None:
         self.asked, self.subscribed, self.master = [], [], True
+        self.sleeping = False
+        self.heard = "我到家了"
 
     def request(self, method, body=None, *, upload=None, timeout=None):
         self.asked.append((method, body))
         if method == "input":
             return {"accepted": True, "reply": "欢迎回来", "emotion": "happy"}
         if method == "stt":
-            return {"text": "我到家了", "master": self.master}
+            return {"text": self.heard, "master": self.master}
+        if method == "mobile.sleep":
+            before = self.sleeping
+            self.sleeping = body.get("on", body.get("text") == "哄我睡")
+            return {"active": self.sleeping, "was_active": before, "enabled": True}
         if method == "tts":
             return NS(data=clip())
         if method == "see":
@@ -152,6 +159,69 @@ async def test_her_answer_as_she_writes_it_goes_to_the_phone_that_asked(her):
     her._asking = her.phones[phone.dev]
     her._reply({"turn_id": 9, "text": "欢迎", "source": ADDON_ID}, False)
     assert link.sent[-1] == {"type": "reply", "turn": 9, "text": "欢迎", "final": False}
+
+
+@pytest.mark.parametrize("kind", ["say", "voice", "sleep"])
+async def test_bedtime_goes_to_one_phone_as_stereo_then_drains(her, kind):
+    device = Device(b"s" * 8, "iPhone", b"k" * 32, 0)
+    other = Device(b"o" * 8, "另一台", b"k" * 32, 0)
+    link, elsewhere = session(), session()
+    packets = []
+    started, answered, played, stopped = (asyncio.Event() for _ in range(4))
+
+    def message(item):
+        link.sent.append(item)
+        if item["type"] == "sleep":
+            (started if item["on"] else stopped).set()
+        if item["type"] == "got":
+            answered.set()
+
+    def audio(packet):
+        packets.append(packet)
+        if len(packets) >= 5:
+            played.set()
+
+    link.message, link.audio = message, audio
+    her.sleep_supported = True
+    her.connected(link, device)
+    her.connected(elsewhere, other)
+    link.on_message({"type": "hello", "app": "open", "sleep": True})
+    her.client.heard = "哄我睡"
+    item = {"type": kind, "id": "user", "t": 1}
+    if kind == "say":
+        item["text"] = "哄我睡"
+    elif kind == "voice":
+        item["opus"] = encode_her(np.zeros(16000, dtype=np.int16), 16000)[0]
+    else:
+        item["on"] = True
+    link.on_message(item)
+    await asyncio.wait_for(started.wait(), 5)
+    assert {"type": "sleep", "on": True} in link.sent
+    assert "sleep" not in kinds(elsewhere.sent)
+    assert her._subscription()["audio_owner"]
+    if kind != "sleep":
+        await asyncio.wait_for(answered.wait(), 5)
+        assert any(method == "input" and body["voice"] and body["present"]
+                   for method, body in her.client.asked)
+        assert not any(method == "tts" for method, _ in her.client.asked)
+    her._audio_start({"stream_id": 31, "session": device.dev.hex(), "kind": "sleep",
+                      "sample_rate": 48000, "channels": 2, "share": .14})
+    bed = np.zeros((960, 2), dtype="<i2")
+    bed[:, 0] = 1000 * np.sin(np.arange(960) * np.pi / 40)
+    for _ in range(10):
+        her._audio_chunk(31, bed.tobytes())
+    await asyncio.wait_for(played.wait(), 5)
+    decoder = av.CodecContext.create("libopus", "r")
+    decoder.sample_rate, decoder.layout = 48000, "stereo"
+    pcm = np.concatenate([frame.to_ndarray().T if frame.format.is_planar else frame.to_ndarray().reshape(-1, 2)
+                          for packet in packets for frame in decoder.decode(av.Packet(packet))])
+    left, right = np.max(np.abs(pcm.astype(float)), axis=0)
+    assert left > 0 and left > 5 * right
+    link.on_message({"type": "sleep", "on": False})
+    her._audio_end(31, True)
+    await asyncio.wait_for(stopped.wait(), 5)
+    assert link.sent[-1] == {"type": "sleep", "on": False}
+    assert her.bed is None
 
 
 async def test_away_a_message_she_wrote_for_his_phone_goes_to_every_phone_as_written(her):

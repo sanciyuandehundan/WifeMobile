@@ -17,28 +17,33 @@ import kotlin.concurrent.thread
 
 /** The phone as his microphone and her speaker during a call (protocol.md 声音的编码). The system's echo canceller keeps
  *  her voice from the speaker out of the microphone. */
-class Voice(context: Context, private val session: Session) {
+class Voice(context: Context, private val session: Session, private val playbackOnly: Boolean = false) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val frames = ConcurrentHashMap<Int, ByteArray>()
     @Volatile private var running = false
     @Volatile private var next = -1
     @Volatile private var firstAt = 0L
     @Volatile private var lastSeq = 0
+    @Volatile var muted = false
     @Volatile var speaker = true
         set(value) { field = value; if (running) route() }
 
     fun start() {
         running = true
-        audio.mode = AudioManager.MODE_IN_COMMUNICATION
-        route()
-        thread(name = "microphone", isDaemon = true) { microphone() }
+        if (!playbackOnly) {
+            audio.mode = AudioManager.MODE_IN_COMMUNICATION
+            route()
+            thread(name = "microphone", isDaemon = true) { microphone() }
+        }
         thread(name = "her-voice", isDaemon = true) { play() }
     }
 
     fun stop() {
         running = false
-        if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
-        audio.mode = AudioManager.MODE_NORMAL
+        if (!playbackOnly) {
+            if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
+            audio.mode = AudioManager.MODE_NORMAL
+        }
     }
 
     /** A headset when there is one, else the loudspeaker or the earpiece as he chose. */
@@ -93,17 +98,18 @@ class Voice(context: Context, private val session: Session) {
     }
 
     private fun play() {
-        val size = maxOf(AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT),
-                         960 * 2 * 4)
+        val size = maxOf(AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT),
+                         960 * 2 * 2 * 4)
         val track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setAudioAttributes(AudioAttributes.Builder()
+                                    .setUsage(if (playbackOnly) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                    .setContentType(if (playbackOnly) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(size)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        val decoder = Opus.decoder(48000)
+        val decoder = Opus.decoder(48000, 2)
         track.play()
         var missing = 0
         while (running && !session.closed) {
@@ -121,10 +127,11 @@ class Voice(context: Context, private val session: Session) {
             }
             val packet = frames.remove(next)
             val pcm = when {
-                packet != null -> { missing = 0; Opus.decode(decoder, packet, 960) }
-                ++missing <= 3 -> Opus.decode(decoder, null, 960)
+                packet != null -> { missing = 0; Opus.decode(decoder, packet, 960, 2) }
+                ++missing <= 3 -> Opus.decode(decoder, null, 960, 2)
                 else -> { next = -1; missing = 0; continue }      // she finished the sentence
             }
+            track.setVolume(if (muted) 0f else 1f)
             track.write(pcm, 0, pcm.size)                    // blocks: plays in real time
             next = (next + 1) and 0xFFFF
         }
