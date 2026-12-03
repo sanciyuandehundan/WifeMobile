@@ -639,7 +639,7 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
         assert relay.active is None
         conn.phone_message({"type": "hello", "app": "open"}, 1)
         await conn.until(lambda: pending in conn.received_messages)
-        assert conn.received_messages[0] == {"type": "state", "name": "新角色", "avatar_id": "image",
+        assert conn.received_messages[0] == {"type": "state", "name": "新角色", "character": "", "avatar_id": "image",
                                               "awake": True, "away": False, "voiceprint": 0, "sleep": False}
         assert {"type": "avatar", "id": "image", "jpeg": "-_8"} in conn.received_messages
         assert her.card in conn.received_messages

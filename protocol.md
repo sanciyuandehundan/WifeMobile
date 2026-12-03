@@ -110,14 +110,16 @@
 | 手机→电脑 | `{"type":"sleep","on":true}` 开始哄睡，`on:false` 停下；和对她说哄睡或停下使用同一套状态 |
 | 手机→电脑 | `{"type":"enroll","opus"}` 一段录声纹的话；`{"type":"enroll","clear":true}` 清掉手机声纹 |
 | 两边 | `{"type":"got","ids":[…]}` 收到并存下了这些条 |
-| 电脑→手机 | `{"type":"her","id","t","text","ms","opus","link","relay_stream"}` 她的一条话；没有声音时只有 `text`。同一个 `id` 再来一次是补上她的声音。`link`：她自己刷B站看到、想给他看的视频，`text` 是标题，点开就是这个链接。可选的 `relay_stream` 仅发给收到该实时语音流的手机；手机发现这条流已播过或正在播，就不再自动播放气泡 |
+| 电脑→手机 | `{"type":"her","id","t","text","ms","opus","link","relay_stream","her","character"}` 她的一条话；没有声音时只有 `text`。同一个 `id` 再来一次是补上她的声音。`link`：她自己刷B站看到、想给他看的视频，`text` 是标题，点开就是这个链接。可选的 `relay_stream` 仅发给收到该实时语音流的手机；手机发现这条流已播过或正在播，就不再自动播放气泡 |
 | 电脑→手机 | `{"type":"heard","id","text","ok"}` 他那段语音听成了什么；`ok=false`：声纹对不上，她没当成他说的 |
 | 电脑→手机 | `{"type":"reply","turn","text","final"}` 她正在说的话，一个字一个字地出来，只给界面看、不存；说完会另有一条 `her`。`{"type":"cancel","turn"}` 她这句被打断了 |
-| 电脑→手机 | `{"type":"state","name","avatar_id","awake","away","voiceprint"}` 她的名字、头像 ID（空串表示无头像）、电脑上的她醒着没有、他是不是离开了电脑、手机声纹录了几段 |
+| 电脑→手机 | `{"type":"state","name","character","avatar_id","awake","away","voiceprint"}` 她的名字、角色标识、头像 ID（空串表示无头像）、电脑上的她醒着没有、他是不是离开了电脑、手机声纹录了几段 |
 | 电脑→手机 | `{"type":"avatar","id","jpeg"}` 新头像（160×160 JPEG，用 b64 编码）；如果手机在 `hello` 报了相同 ID，重连时不再发送 |
 | 电脑→手机 | `state.sleep:true` 表示电脑支持哄睡；`{"type":"sleep","on":true}` 开始收听，`on:false` 表示已结束（可带 `note` 说明） |
 | 电脑→手机 | `{"type":"voiceprint","count","error"}` 录声纹的结果，`error` 可以没有 |
-| 电脑→手机 | `{"type":"here",…}` 电脑地址变了；`{"type":"card","name","system","card"}` 她的提示词和不常变的输入（WifeBody 附属接口的 `offline`），连上时和每 10 分钟发一次，安卓存下，连不上电脑时用手机上的大脑当她 |
+| 电脑→手机 | `{"type":"here",…}` 电脑地址变了；`{"type":"card","name","character","system","card"}` 她的提示词和不常变的输入（WifeBody 附属接口的 `offline`），连上时、切角色后和每 10 分钟发一次，安卓存下，连不上电脑时用手机上的大脑当她 |
+
+`character` 是可选的稳定角色标识，缺失或为空时手机用名字分开保存聊天。`her` 消息里的 `her` 是入箱时的角色名，不随当前角色变动；空名且无标识的待送旧消息归档。手机发消息也可带 `her` 和 `character`，电脑在 `got` 和 `heard` 中原样返回，切角色后仍能更新原来的记录。
 
 ### 送到
 

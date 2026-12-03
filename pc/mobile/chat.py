@@ -45,6 +45,8 @@ class Outbox:
 
     def waiting(self) -> list[dict]:
         items = [json.loads(f.read_text(encoding="utf-8")) for f in self.folder.glob("*.json") if f != self._seen_file]
+        for item in items:
+            item.setdefault("her", "")          # queued before roles were recorded: do not claim the current role
         return sorted(items, key=lambda item: item["t"])
 
     def seen(self, name: str) -> bool:

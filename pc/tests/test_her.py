@@ -92,7 +92,61 @@ async def test_health_tracks_role_changes_and_optional_avatar_endpoint(her):
     await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
     assert calls == ["avatar"]
     assert link.sent[-1]["name"] == "新角色" and link.sent[-1]["awake"]
+    assert link.sent[-1]["character"] == ""
     assert "avatar" not in kinds(link.sent)
+
+
+async def test_role_is_forwarded_in_state_and_card_and_kept_with_waiting_messages(her):
+    phone, link = Device(b"device07", "phone", bytes(32), 0), session()
+    her.paired(phone)
+    await her._sync_health({"name": "角色甲", "character": "first"}, her._state())
+    her._written({"text": "还没送到的话"})
+    outbox = her.phones[phone.dev].outbox
+    outbox.put({"type": "her", "id": "legacy", "t": 1, "text": "没有角色标记的旧消息"})
+
+    her.connected(link, phone)
+    card_sent = asyncio.Event()
+
+    def send(message):
+        link.sent.append(message)
+        if message["type"] == "card":
+            card_sent.set()
+
+    link.message = send
+    her.client.request = lambda method: {"name": "角色甲", "system": "资料"}
+    card_task = asyncio.create_task(her._fetch_card())
+    try:
+        await asyncio.wait_for(card_sent.wait(), timeout=2)
+        assert [(m["name"], m["character"]) for m in link.sent] == [("角色甲", "first"), ("角色甲", "first")]
+
+        card_sent.clear()
+        her.client.request = lambda method: {"name": "角色甲", "system": "另一份资料"}
+        await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
+        await asyncio.wait_for(card_sent.wait(), timeout=2)
+        link.on_message({"type": "hello", "app": "open"})
+        assert [(m["type"], m["character"]) for m in link.sent[-5:-2]] == [
+            ("state", "second"), ("card", "second"), ("state", "second")]
+        legacy, waiting = link.sent[-2:]
+        assert legacy["id"] == "legacy" and legacy["her"] == ""
+        assert waiting["her"] == "角色甲" and waiting["character"] == "first"
+    finally:
+        card_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await card_task
+
+
+async def test_pending_message_cannot_go_to_a_different_character(her):
+    phone, link = Device(b"device08", "phone", bytes(32), 0), session()
+    her.connected(link, phone)
+    item = {"type": "say", "id": "a1", "t": 1, "text": "留给第一位", "her": "角色甲", "character": "first"}
+    await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
+    link.on_message(item)
+    await asyncio.sleep(0)
+    assert her.client.asked == []
+    await her._sync_health({"name": "角色甲", "character": "first"}, her._state())
+    link.on_message(item)
+    await settle()
+    assert {"type": "got", "ids": ["a1"], "her": "角色甲", "character": "first"} in link.sent
 
 
 async def test_what_he_types_reaches_her_once_and_her_answer_waits_until_his_phone_has_it(her):

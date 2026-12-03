@@ -92,11 +92,13 @@ class Her:
         self.loop = asyncio.get_running_loop()
         self.client: Client | None = None
         self.name, self.awake, self.away, self.voiceprints = "", None, False, 0
+        self.character = ""
         self.avatar_id = ""
         self.avatar: dict | None = None
         self._avatar_unavailable = False
         self.here, self.changed = here, changed
         self.card: dict | None = None
+        self._card_changed = asyncio.Event()
         self.phones: dict[bytes, Phone] = {}
         self.call: Call | None = None
         self.bed: Bed | None = None
@@ -190,8 +192,17 @@ class Her:
         return self.phones[device.dev]
 
     def _state(self) -> dict:
-        return {"type": "state", "name": self.name, "awake": bool(self.awake), "away": self.away,
+        return {"type": "state", "name": self.name, "character": self.character,
+                "awake": bool(self.awake), "away": self.away,
                 "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
+
+    def _role(self) -> dict:
+        return {"her": self.name, "character": self.character}
+
+    def _matches_role(self, item: dict) -> bool:
+        if item.get("character") and self.character:
+            return item["character"] == self.character
+        return not item.get("her") or item["her"] == self.name
 
     def _tell_all(self, message: dict) -> None:
         for phone in self.phones.values():
@@ -266,7 +277,7 @@ class Her:
             try:
                 if self.client is not None and phone.outbox.seen(item["id"]):
                     self._got(phone, item)
-                elif self.client is not None:
+                elif self.client is not None and self._matches_role(item):
                     await self._answer(phone, item)
             except Exception as exc:
                 logger.warning("没能把他从手机发来的%s交给她：%s", {"say": "话", "voice": "语音", "photo": "照片"}[item["type"]],
@@ -276,15 +287,20 @@ class Her:
     @staticmethod
     def _got(phone: Phone, item: dict) -> None:
         phone.outbox.remember(item["id"])
-        phone.send({"type": "got", "ids": [item["id"]]})
+        phone.send({"type": "got", "ids": [item["id"]], **Her._item_role(item)})
+
+    @staticmethod
+    def _item_role(item: dict) -> dict:
+        return {key: item[key] for key in ("her", "character") if key in item}
 
     async def _answer(self, phone: Phone, item: dict) -> None:
         client, kind = self.client, item["type"]
+        role = self._role()
         if kind == "voice":
             heard = await asyncio.to_thread(client.request, "stt", {"speaker": "phone"},
                                             upload=wav(his_recording(item["opus"])), timeout=60)
             his = bool(heard.get("master", True))
-            phone.send({"type": "heard", "id": item["id"], "text": heard["text"], "ok": his})
+            phone.send({"type": "heard", "id": item["id"], "text": heard["text"], "ok": his, **self._item_role(item)})
             if not his or not heard["text"]:       # not his voice, or nothing said: she does not take it
                 return self._got(phone, item)
             text = heard["text"]
@@ -320,7 +336,7 @@ class Her:
         reply = str(result.get("reply") or "").strip()
         if not result.get("accepted") or not reply:
             return
-        mine = self._her([phone], reply)
+        mine = self._her([phone], reply, **role)
         if not live and (kind == "voice" or item.get("voice")):
             await self._voice(mine, [phone], result.get("emotion"))
 
@@ -390,12 +406,15 @@ class Her:
                 self._drop_bed(stop_source=False)
         self.loop.call_later(max(.35, bed.tail_until - self.loop.time() + .02), drained)
 
-    def _her(self, phones: list[Phone], text: str) -> dict:
-        item = {"type": "her", "id": item_id(), "t": now_ms(), "text": text}
+    def _her(self, phones: list[Phone], text: str, **role) -> dict:
+        item = {"type": "her", "id": item_id(), "t": now_ms(), "text": text, **role}
         self._keep(item, phones)
         return item
 
     def _keep(self, item: dict, phones: list[Phone], *, relay_phone=None, stream_id=None) -> None:
+        # The same item may be sent again with audio after the computer has changed roles.
+        item.setdefault("her", self.name)
+        item.setdefault("character", self.character)
         for phone in phones:
             message = {**item, "relay_stream": stream_id} if phone.device.dev == relay_phone else item.copy()
             phone.outbox.put(message)
@@ -496,7 +515,11 @@ class Her:
             await asyncio.sleep(10)
 
     async def _sync_health(self, health: dict, before: dict) -> None:
-        self.name = health.get("name") or ""
+        role = (health.get("name") or "", health.get("character") or "")
+        if role != (self.name, self.character):
+            self.name, self.character = role
+            self.card = None
+            self._card_changed.set()
         self.sleep_supported = bool(health.get("mobile_sleep"))
         self.awake = True
         avatar_id = health.get("avatar_id") or ""
@@ -732,10 +755,17 @@ class Her:
     async def _fetch_card(self) -> None:
         """Her prompt and what seldom changes about her and him, for the phone to be her when it can't reach us."""
         while True:
-            if self.client is not None:
+            self._card_changed.clear()
+            name, character = self.name, self.character
+            if self.client is not None and name:
                 try:
-                    self.card = {"type": "card", **await asyncio.to_thread(self.client.request, "offline")}
-                    self._tell_all(self.card)
+                    card = await asyncio.to_thread(self.client.request, "offline")
+                    if (name, character) == (self.name, self.character) and card.get("name", name) == name:
+                        self.card = {**card, "type": "card", "name": name, "character": character}
+                        self._tell_all(self.card)
                 except Exception as exc:
                     logger.info("没拿到离线资料：%s", exc)
-            await asyncio.sleep(600 if self.card else 10)
+            try:
+                await asyncio.wait_for(self._card_changed.wait(), timeout=600 if self.card else 10)
+            except asyncio.TimeoutError:
+                pass

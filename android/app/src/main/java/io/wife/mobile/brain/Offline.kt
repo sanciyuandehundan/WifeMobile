@@ -150,10 +150,9 @@ class Offline(val folder: File, private val keep: Keep) {
 
     /** Her answer to ``text``; ``onText`` gets what she has said so far. Returns (reply, how long it took). */
     @Synchronized
-    fun answer(text: String, onText: (String) -> Unit): Pair<String, String> {
-        val card = card() ?: return "" to "还没有她的资料：先在家和她通一次话"
+    fun answer(text: String, character: String, card: JSONObject, onText: (String) -> Unit): Pair<String, String> {
         if (handle == 0L) return "" to "手机上的她还没醒"
-        val talk = talk()
+        val talk = talk(character)
         val id = (talk.maxOfOrNull { it.id } ?: 0) + 1
         val now = System.currentTimeMillis()
         val parser = ReplyParser()
@@ -165,13 +164,13 @@ class Offline(val folder: File, private val keep: Keep) {
         val reply = parser.text.trim()
         keep.update { saved ->
             val kept = (talk + Said(true, text, now, id) + Said(false, reply, System.currentTimeMillis(), 0)).takeLast(24)
-            saved.put("talk", JSONArray(kept.map { JSONObject().put("his", it.his).put("text", it.text).put("at", it.at).put("id", it.id) }))
+            saved.put("talk:$character", JSONArray(kept.map { JSONObject().put("his", it.his).put("text", it.text).put("at", it.at).put("id", it.id) }))
         }
         return reply to stats
     }
 
-    fun talk(): List<Said> {
-        val saved = keep.load().optJSONArray("talk") ?: return emptyList()
+    private fun talk(character: String): List<Said> {
+        val saved = keep.load().optJSONArray("talk:$character") ?: return emptyList()
         return (0 until saved.length()).map { saved.getJSONObject(it) }
             .map { Said(it.getBoolean("his"), it.getString("text"), it.getLong("at"), it.optInt("id")) }
     }

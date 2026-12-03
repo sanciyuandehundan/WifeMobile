@@ -102,12 +102,13 @@ final class Wife: ObservableObject {
     private var fetchQuiet: DispatchWorkItem?
     private var autoVoiceQueue: [(id: String, relay: UInt64?)] = []
     private var sentItems = Set<String>()
+    private var character = ""
     private var avatarID = ""
     private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("wife-avatar.jpg")
 
     init() {
-        items = chat.items
+        refresh()
         player.finished = { [weak self] in self?.playNextVoice() }
         phoneAudio.beforeRecording = { [weak self] in
             guard let self else { return (.record, {}) }
@@ -131,12 +132,72 @@ final class Wife: ObservableObject {
         let saved = keep.load()
         paired = saved["key"] != nil
         computer = (saved["here"] as? [String: Any])?["name"] as? String ?? ""
-        let name = saved["her"] as? String ?? (saved["card"] as? [String: Any])?["name"] as? String ?? "她"
-        if her != name { her = name }
+        let card = saved["card"] as? [String: Any] ?? [:]
+        if let name = saved["her"] as? String {
+            showRole(name: name, character: saved["character"] as? String ?? "")
+        } else {
+            showRole(name: card["name"] as? String ?? "", character: card["character"] as? String ?? "")
+        }
         let id = saved["avatar_id"] as? String ?? ""
         if id != avatarID {
             avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
             avatarID = avatar == nil ? "" : id
+        }
+    }
+
+    private func showRole(name: String, character: String) {
+        self.character = character
+        let title = name.isEmpty ? "她" : name
+        if her != title { her = title }
+        let key = ChatCharacter.key(character: character, name: name) ?? "unassigned"
+        guard key != chat.key else { return }
+        chat.switchCharacter(key: key)
+        resetChatPlayback()
+        typing = ""
+        items = chat.items
+    }
+
+    private func resetChatPlayback() {
+        sentItems.removeAll()
+        autoVoiceQueue.removeAll()
+        player.stop()
+    }
+
+    private func rememberRole(_ message: [String: Any], card: Bool = false) {
+        let name = message["name"] as? String ?? ""
+        let character = message["character"] as? String ?? ""
+        let saved = keep.load()
+        // Old computers may send a cached card for a role they have already left.
+        let authoritative = !card || message["character"] != nil
+        let useRole = (!name.isEmpty || !character.isEmpty) && (authoritative || saved["her"] == nil)
+        let cacheRole = useRole && authoritative && (saved["her"] as? String != name || saved["character"] as? String != character)
+        if card || cacheRole {
+            keep.update {
+                if card { $0["card"] = message }
+                if cacheRole {
+                    $0["her"] = name
+                    $0["character"] = character
+                }
+            }
+        }
+        if useRole { showRole(name: name, character: character) }
+    }
+
+    private func chatStore(for message: [String: Any]) -> Chat {
+        guard message["her"] != nil || message["character"] != nil else { return chat }
+        let key = ChatCharacter.key(character: message["character"] as? String ?? "", name: message["her"] as? String ?? "")
+        return chat.store(for: key ?? "legacy")
+    }
+
+    func clearChat(key: String) {
+        guard chat.key == key else { return }
+        do {
+            try chat.clear()
+            resetChatPlayback()
+            typing = ""
+            items = chat.items
+        } catch {
+            note = "没能清空聊天记录"
         }
     }
 
@@ -351,10 +412,7 @@ final class Wife: ObservableObject {
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             voiceprints = (message["voiceprint"] as? NSNumber)?.intValue ?? voiceprints
-            if let name = message["name"] as? String, !name.isEmpty, name != her || keep.load()["her"] == nil {
-                keep.update { $0["her"] = name }
-                her = name
-            }
+            rememberRole(message)
             if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
                 clearAvatar()
             }
@@ -382,18 +440,22 @@ final class Wife: ObservableObject {
             herSaid(message)
         case "heard":
             guard let id = message["id"] as? String else { return }
-            chat.update(id) {
+            let store = chatStore(for: message)
+            store.update(id) {
                 $0.text = message["text"] as? String ?? ""
                 $0.heard = message["ok"] as? Bool ?? true
             }
-            items = chat.items
+            if store === chat { items = chat.items }
         case "got":
+            let store = chatStore(for: message)
             for id in message["ids"] as? [String] ?? [] {
-                chat.update(id) { $0.pending = false }
+                store.update(id) { $0.pending = false }
                 sentItems.remove(id)
             }
-            items = chat.items
-            if awake == true { resend() }
+            if store === chat {
+                items = chat.items
+                if awake == true { resend() }
+            }
         case "reply":
             typing = message["final"] as? Bool == true ? "" : message["text"] as? String ?? ""
         case "cancel":
@@ -406,8 +468,8 @@ final class Wife: ObservableObject {
         case "here":
             work.async { self.link.remember(message) }
         case "card":
-            keep.update { $0["card"] = message }
-            refresh()
+            rememberRole(message, card: true)
+            if awake == true { resend() }
         default:
             break
         }
@@ -425,20 +487,22 @@ final class Wife: ObservableObject {
         let text = message["text"] as? String ?? ""
         let voice = (message["opus"] as? String).flatMap(Crypto.unb64)
         let ms = (message["ms"] as? NSNumber)?.intValue ?? 0
-        let new = !chat.has(id)
-        let newVoice = voice.map { new || chat.voice(id) != $0 } ?? false
+        let store = chatStore(for: message)
+        let new = !store.has(id)
+        let newVoice = voice.map { new || store.voice(id) != $0 } ?? false
         if new {
             let rawT = (message["t"] as? NSNumber)?.int64Value ?? Crypto.now()
-            chat.add(Item(id: id, his: false, t: nextChatTime(rawT),
-                          kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
-                     voice: voice)
+            store.add(Item(id: id, his: false, t: rawT,
+                           kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
+                      voice: voice)
         } else if let voice, newVoice {                              // her voice for words already here
-            chat.update(id, voice: voice) {
+            store.update(id, voice: voice) {
                 $0.kind = .voice
                 $0.ms = ms
             }
         }
         send(["type": "got", "ids": [id]])
+        guard store === chat else { return }
         typing = ""
         items = chat.items
         if !front, new {
@@ -500,8 +564,11 @@ final class Wife: ObservableObject {
     }
 
     private func post(_ item: Item, voice: Data? = nil, photo: Data? = nil) {
-        var item = item
-        item.t = nextChatTime(item.t)
+        guard chat.key != "unassigned" else {
+            note = "先连上电脑，等她的名字显示出来再发消息"
+            connect()
+            return
+        }
         chat.add(item, voice: voice, photo: photo)
         items = chat.items
         if connected, awake == true {
@@ -511,12 +578,8 @@ final class Wife: ObservableObject {
         }
     }
 
-    private func nextChatTime(_ rawT: Int64) -> Int64 {
-        max(rawT, (chat.items.last?.t ?? 0) + 1)
-    }
-
     private func wire(_ item: Item) -> [String: Any] {
-        var message: [String: Any] = ["id": item.id, "t": item.t]
+        var message: [String: Any] = ["id": item.id, "t": item.t, "her": her, "character": character]
         if voiceReplies { message["voice"] = true }
         switch item.kind {
         case .text:
@@ -536,21 +599,21 @@ final class Wife: ObservableObject {
 
     /// His items the computer has not confirmed: sent again whenever she is awake on a new session.
     private func resend() {
-        guard connected else { return }
+        guard connected, chat.key != "unassigned" else { return }
         for item in chat.items where item.his && item.pending && !sentItems.contains(item.id) {
             guard send(wire(item)) else { return }
             sentItems.insert(item.id)
         }
     }
 
-    func play(_ item: Item) {
+    func play(_ item: Item, from store: Chat? = nil) {
         autoVoiceQueue.removeAll()
         if player.playing == item.id {
             player.stop()
             return
         }
         guard !sleeping, !muted else { return }
-        if let recording = chat.voice(item.id) {
+        if let recording = (store ?? chat).voice(item.id) {
             player.play(item.id, recording, rate: item.his ? 16000 : 48000, mix: computerAudio.messageMix)
         }
     }

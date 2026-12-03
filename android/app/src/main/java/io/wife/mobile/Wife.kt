@@ -68,7 +68,10 @@ object Wife {
     lateinit var keep: Keep
     lateinit var link: Link
     lateinit var offline: Offline
-    lateinit var chat: Chat
+    @Volatile lateinit var chat: Chat
+        private set
+    private lateinit var characters: File
+    private var character = ""
     private lateinit var app: Context
     val screen = MutableStateFlow(Screen())
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -94,21 +97,65 @@ object Wife {
         link = Link(keep).apply { onHere = { refresh() } }
         // inside the app's own storage: Android wipes an Android/data folder it didn't create (it took 4.7 GB with it)
         offline = Offline(File(context.filesDir, "brain").apply { mkdirs() }, keep)
-        chat = Chat(File(context.filesDir, "chat"))
+        val chatRoot = File(context.filesDir, "chat")
+        characters = File(chatRoot, "characters")
+        Chat.archiveLegacy(chatRoot, characters)
+        chat = Chat(File(characters, "unassigned"))
         screen.update { it.copy(voiceReplies = settings().getBoolean("voiceReplies", false)) }
         speech = TextToSpeech(context) { if (it == TextToSpeech.SUCCESS) speech?.language = Locale.CHINESE }
         refresh()
         shown()
     }
 
+    @Synchronized
     fun refresh() {
         val saved = keep.load()
         val here = saved.optJSONObject("here") ?: JSONObject()
         val card = saved.optJSONObject("card")
-        screen.update {
-            it.copy(paired = saved.has("key"), computer = here.optString("name"),
-                    her = card?.optString("name")?.takeIf(String::isNotEmpty) ?: it.her)
+        if (saved.has("her")) showRole(saved.optString("her"), saved.optString("character"))
+        else showRole(card?.optString("name").orEmpty(), card?.optString("character").orEmpty())
+        screen.update { it.copy(paired = saved.has("key"), computer = here.optString("name")) }
+    }
+
+    private fun showRole(name: String, character: String) {
+        this.character = character
+        val key = Chat.characterKey(character, name) ?: "unassigned"
+        val changed = key != chat.key
+        if (changed) {
+            chat = Chat(File(characters, key))
+            Player.stop()
         }
+        screen.update { it.copy(her = name.ifEmpty { "她" }, items = chat.items, typing = if (changed) "" else it.typing) }
+    }
+
+    private fun rememberRole(message: JSONObject, card: Boolean = false) {
+        val name = message.optString("name")
+        val character = message.optString("character")
+        val key = Chat.characterKey(character, name) ?: return
+        val saved = keep.load()
+        if (card && !message.has("character")) {
+            if (!saved.has("her") || (saved.optString("her") == name && saved.optString("character").isEmpty())) {
+                keep.update { it.put("card", message) }
+                if (!saved.has("her")) showRole(name, character)
+            }
+            return
+        }
+        if (card || saved.optString("her") != name || saved.optString("character") != character) {
+            keep.update {
+                if (card) it.put("card", message)
+                else it.optJSONObject("card")?.let { old ->
+                    if (Chat.characterKey(old.optString("character"), old.optString("name")) != key) it.remove("card")
+                }
+                it.put("her", name).put("character", character)
+            }
+        }
+        showRole(name, character)
+    }
+
+    private fun chatStore(message: JSONObject): Chat {
+        if (!message.has("her") && !message.has("character")) return chat
+        val key = Chat.characterKey(message.optString("character"), message.optString("her")) ?: "legacy"
+        return if (key == chat.key) chat else Chat(File(characters, key))
     }
 
     fun note(text: String) = screen.update { it.copy(note = text) }
@@ -182,14 +229,15 @@ object Wife {
 
     // ── what the computer says ──
 
+    @Synchronized
     private fun heard(message: JSONObject) {
         when (message.optString("type")) {
             "state" -> {
+                rememberRole(message)
                 screen.update {
                     it.copy(awake = message.optBoolean("awake"), away = message.optBoolean("away"),
                             sleepAvailable = message.optBoolean("sleep"),
-                            voiceprints = message.optInt("voiceprint", it.voiceprints),
-                            her = message.optString("name").ifEmpty { it.her })
+                            voiceprints = message.optInt("voiceprint", it.voiceprints))
                 }
                 if (message.optBoolean("awake")) resend()
             }
@@ -199,13 +247,15 @@ object Wife {
             }
             "her" -> herSaid(message)
             "heard" -> {
-                chat.update(message.optString("id")) { it.copy(text = message.optString("text"), heard = message.optBoolean("ok", true)) }
-                shown()
+                val store = chatStore(message)
+                store.update(message.optString("id")) { it.copy(text = message.optString("text"), heard = message.optBoolean("ok", true)) }
+                if (store === chat) shown()
             }
             "got" -> {
                 val ids = message.optJSONArray("ids") ?: JSONArray()
-                for (i in 0 until ids.length()) chat.update(ids.getString(i)) { it.copy(pending = false) }
-                shown()
+                val store = chatStore(message)
+                for (i in 0 until ids.length()) store.update(ids.getString(i)) { it.copy(pending = false) }
+                if (store === chat) shown()
             }
             "reply" -> screen.update { it.copy(typing = if (message.optBoolean("final")) "" else message.optString("text")) }
             "cancel" -> screen.update { it.copy(typing = "") }
@@ -213,7 +263,7 @@ object Wife {
                 it.copy(voiceprints = message.optInt("count", it.voiceprints), enrolling = message.optString("error").ifEmpty { "电脑记下了" })
             }
             "here" -> link.remember(message)
-            "card" -> { keep.update { it.put("card", message) }; refresh() }
+            "card" -> rememberRole(message, card = true)
         }
     }
 
@@ -221,14 +271,16 @@ object Wife {
         val id = message.optString("id").ifEmpty { return }
         val text = message.optString("text")
         val voice = message.optString("opus").takeIf(String::isNotEmpty)?.let(Crypto::unb64)
-        val new = !chat.has(id)
+        val store = chatStore(message)
+        val new = !store.has(id)
         if (new) {
-            chat.add(Item(id, false, message.optLong("t", System.currentTimeMillis()), if (voice == null) "text" else "voice",
-                          text, message.optInt("ms"), link = message.optString("link")), voice = voice)
+            store.add(Item(id, false, message.optLong("t", System.currentTimeMillis()), if (voice == null) "text" else "voice",
+                           text, message.optInt("ms"), link = message.optString("link")), voice = voice)
         } else if (voice != null) {                                  // her voice for words already here
-            chat.update(id, voice) { it.copy(kind = "voice", ms = message.optInt("ms")) }
+            store.update(id, voice) { it.copy(kind = "voice", ms = message.optInt("ms")) }
         }
         session?.message(JSONObject().put("type", "got").put("ids", JSONArray().put(id)))
+        if (store !== chat) return
         screen.update { it.copy(typing = "") }
         shown()
         if (!front && new) LinkService.notify(app, screen.value.her, if (message.has("link")) "给你看这个：$text" else text,
@@ -278,15 +330,21 @@ object Wife {
         }
     }
 
+    @Synchronized
     private fun post(item: Item, voice: ByteArray? = null, photo: ByteArray? = null) {
-        chat.add(item, voice, photo)
+        if (chat.key == "unassigned") {
+            note("先连上电脑，等她的名字显示出来再发消息")
+            connectNow()
+            return
+        }
+        val appended = chat.add(item, voice, photo)
         shown()
         val s = session
-        if (s != null && screen.value.awake == true) s.message(wire(item)) else connectNow()
+        if (s != null && screen.value.awake == true) s.message(wire(appended)) else connectNow()
     }
 
     private fun wire(item: Item): JSONObject {
-        val message = JSONObject().put("id", item.id).put("t", item.t)
+        val message = JSONObject().put("id", item.id).put("t", item.t).put("her", screen.value.her).put("character", character)
         if (screen.value.voiceReplies) message.put("voice", true)
         when (item.kind) {
             "voice" -> message.put("type", "voice").put("ms", item.ms).put("opus", Crypto.b64(chat.voice(item.id) ?: ByteArray(0)))
@@ -400,17 +458,27 @@ object Wife {
 
     // ── her brain on the phone, when the computer can't be reached ──
 
+    @Synchronized
     private fun answerHere(words: String) {
-        chat.add(Item(newId(), true, System.currentTimeMillis(), "text", words))
+        val card = offline.card() ?: return note("还没有她的资料：先连上电脑")
+        val store = chat
+        store.add(Item(newId(), true, System.currentTimeMillis(), "text", words))
         shown()
         screen.update { it.copy(thinking = true) }
         scope.launch {
-            val (reply, stats) = offline.answer(words) { text -> screen.update { it.copy(typing = text) } }
-            screen.update { it.copy(thinking = false, offline = stats, typing = "") }
-            if (reply.isNotEmpty()) {
-                chat.add(Item(newId(), false, System.currentTimeMillis(), "text", reply, phone = true))
-                shown()
-                if (!screen.value.muted) speech?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "her")
+            val (reply, stats) = offline.answer(words, store.key, card) { text ->
+                synchronized(this@Wife) { if (chat.key == store.key) screen.update { it.copy(typing = text) } }
+            }
+            synchronized(this@Wife) {
+                screen.update { it.copy(thinking = false, offline = stats, typing = if (chat.key == store.key) "" else it.typing) }
+                if (reply.isNotEmpty()) {
+                    val destination = if (chat.key == store.key) chat else Chat(File(characters, store.key))
+                    destination.add(Item(newId(), false, System.currentTimeMillis(), "text", reply, phone = true))
+                    if (destination === chat) {
+                        shown()
+                        if (!screen.value.muted) speech?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "her")
+                    }
+                }
             }
         }
     }

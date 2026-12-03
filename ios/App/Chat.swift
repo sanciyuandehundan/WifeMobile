@@ -1,10 +1,11 @@
 import Copus
 import Foundation
 import UIKit
+import WifeLink
 
 /// One line in the conversation with her, kept on the phone (protocol.md 消息): his words, voice messages and photos,
 /// and hers. His wait as ``pending`` until the computer says it has them.
-struct Item: Identifiable, Codable, Equatable {
+struct Item: Identifiable, Codable, Equatable, ChatOrderItem {
     enum Kind: String, Codable { case text, voice, photo }
 
     let id: String
@@ -20,28 +21,94 @@ struct Item: Identifiable, Codable, Equatable {
     var date: Date { Date(timeIntervalSince1970: TimeInterval(t) / 1000) }
 }
 
-/// The conversation on this phone: chat.json beside one file per recording (.opus) or photo (.jpg), in the app's own
-/// storage, which iOS keeps encrypted while the phone is locked.
+/// Each character keeps chat.json beside its recordings and photos in the app's own storage.
 final class Chat {
+    private struct History: Codable {
+        var items: [Item]
+        var fixedVersion: Int?
+    }
+
     private(set) var items: [Item] = []
-    private let folder: URL
+    private(set) var key: String
+    private let root: URL
+    private var folder: URL { root.appendingPathComponent("characters/\(key)", isDirectory: true) }
+    private var index: URL { folder.appendingPathComponent("chat.json") }
+    var hasArchive: Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent("characters/legacy/chat.json").path) }
     private let pictures = NSCache<NSString, UIImage>()
 
-    init() {
-        folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    convenience init() {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("chat", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: folder.appendingPathComponent("chat.json")),
-           let saved = try? JSONDecoder().decode([Item].self, from: data) {
-            items = saved
+        self.init(root: root, key: "unassigned")
+        archiveLegacy()
+    }
+
+    private init(root: URL, key: String) {
+        self.root = root
+        self.key = key
+        load()
+    }
+
+    func switchCharacter(key: String) {
+        guard key != self.key else { return }
+        self.key = key
+        pictures.removeAllObjects()
+        load()
+    }
+
+    func store(for key: String?) -> Chat {
+        guard let key, key != self.key else { return self }
+        return Chat(root: root, key: key)
+    }
+
+    private func archiveLegacy() {
+        let fm = FileManager.default
+        let oldIndex = root.appendingPathComponent("chat.json")
+        guard fm.fileExists(atPath: oldIndex.path) else { return }
+        let archive = store(for: "legacy")
+        do {
+            try fm.createDirectory(at: archive.folder, withIntermediateDirectories: true)
+            for attachment in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            where ["opus", "jpg"].contains(attachment.pathExtension) {
+                try fm.moveItem(at: attachment, to: archive.folder.appendingPathComponent(attachment.lastPathComponent))
+            }
+            try fm.moveItem(at: oldIndex, to: archive.index)
+            archive.load()
+        } catch {
+            NSLog("旧版聊天记录归档失败：%@", error.localizedDescription)
         }
+    }
+
+    private func load() {
+        items = []
+        guard let data = try? Data(contentsOf: index) else { return }
+        let decoder = JSONDecoder()
+        if let history = try? decoder.decode(History.self, from: data) {
+            items = history.items
+            if (history.fixedVersion ?? 0) >= ChatOrderFix.version { return }
+        } else if let legacy = try? decoder.decode([Item].self, from: data) {
+            items = legacy
+        } else {
+            return
+        }
+        ChatOrderFix.repair(&items)
+        save()
+    }
+
+    func clear() throws {
+        if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+        items = []
+        pictures.removeAllObjects()
     }
 
     func has(_ id: String) -> Bool { items.contains { $0.id == id } }
 
     func add(_ item: Item, voice: Data? = nil, photo: Data? = nil) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if let voice { try? voice.write(to: file(item.id, "opus")) }
         if let photo { try? photo.write(to: file(item.id, "jpg")) }
+        var item = item
+        if let last = items.last, item.t <= last.t { item.t = last.t + 1 }
         items.append(item)
         save()
     }
@@ -66,8 +133,8 @@ final class Chat {
     private func file(_ id: String, _ kind: String) -> URL { folder.appendingPathComponent("\(id).\(kind)") }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: folder.appendingPathComponent("chat.json"), options: .atomic)
+        if let data = try? JSONEncoder().encode(History(items: items, fixedVersion: ChatOrderFix.version)) {
+            try? data.write(to: index, options: .atomic)
         }
     }
 }

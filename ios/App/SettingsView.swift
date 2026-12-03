@@ -8,6 +8,9 @@ struct SettingsView: View {
     @State var scanning = false
     @State var clearing = false
     @State var enrolling = false
+    @State private var clearingChat = false
+    @State private var chatToClear = ""
+    @State private var archived = false
 
     var body: some View {
         if enrolling {
@@ -50,6 +53,23 @@ struct SettingsView: View {
                             .font(.system(size: 15, weight: .semibold)).foregroundStyle(P.accent).padding(.top, 2)
                     }
                     Card {
+                        Heading("聊天记录")
+                        Button("清空当前聊天记录", role: .destructive) {
+                            chatToClear = wife.chat.key
+                            clearingChat = true
+                        }
+                        .foregroundStyle(P.danger)
+                        .disabled(wife.items.isEmpty)
+                        .confirmationDialog("清空当前聊天记录？", isPresented: $clearingChat, titleVisibility: .visible) {
+                            Button("清空", role: .destructive) { wife.clearChat(key: chatToClear) }
+                        } message: {
+                            Text("只会删除这部手机上当前角色的消息、语音和照片，无法撤销。")
+                        }
+                        if wife.chat.hasArchive {
+                            Button("查看旧版聊天记录") { archived = true }.foregroundStyle(P.accent)
+                        }
+                    }
+                    Card {
                         Heading("声纹")
                         Text("录过以后，手机传来的声音（通话、语音消息）要对得上你的声纹，她才当成是你说的。还没录时，配对过的手机就算你。")
                             .font(.system(size: 13)).foregroundStyle(P.muted)
@@ -83,12 +103,40 @@ struct SettingsView: View {
         .confirmationDialog("清掉手机上录的声纹？", isPresented: $clearing, titleVisibility: .visible) {
             Button("清掉", role: .destructive) { wife.clearVoiceprint() }
         }
+        .sheet(isPresented: $archived) { ArchivedChatView(chat: wife.chat.store(for: "legacy")) }
         .sheet(isPresented: $scanning) {
             ScanSheet {
                 scanning = false
                 dismiss()
             }
         }
+    }
+}
+
+private struct ArchivedChatView: View {
+    @EnvironmentObject var wife: Wife
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var player = Wife.shared.player
+    @State var looking: Item?
+    let chat: Chat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar(title: "旧版聊天记录", done: { dismiss() })
+            Text("旧版没有记录消息属于哪个角色，所以单独存放。")
+                .font(.footnote).foregroundStyle(P.muted).padding(12)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(chat.items) { item in
+                        Bubble(item: item, chat: chat, playing: player.playing == item.id,
+                               play: { wife.play(item, from: chat) }, look: { looking = item })
+                    }
+                }
+                .padding(12)
+            }
+        }
+        .background(P.window.ignoresSafeArea())
+        .fullScreenCover(item: $looking) { item in PhotoView(image: chat.picture(item.id)) }
     }
 }
 
