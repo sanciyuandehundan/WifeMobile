@@ -70,6 +70,7 @@ class BLEConnection:
         self._frames = FrameBuffer()
         self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
         self._closed = False
+        self._disconnected = False
         max_wwo = getattr(audio_rx, "max_write_without_response_size", None)
         self.max_audio_size = int(max_wwo) if isinstance(max_wwo, int) and max_wwo >= DEFAULT_CHUNK else DEFAULT_CHUNK
         self.max_ctrl_size = max(DEFAULT_CHUNK, min(self.max_audio_size, MAX_CTRL_CHUNK))
@@ -143,15 +144,18 @@ class BLEConnection:
 
     async def aclose(self) -> None:
         self._signal_close()
+        if self._disconnected:
+            return
+        self._disconnected = True
         try:
             if getattr(self._client, "is_connected", False):
                 await self._client.disconnect()
-        except (OSError, BleakError):
+        except (OSError, BleakError, TypeError):
             pass
 
     def close(self) -> None:
         self._signal_close()
-        if getattr(self._client, "is_connected", False):
+        if not self._disconnected and getattr(self._client, "is_connected", False):
             try:
                 self._loop.create_task(self.aclose())
             except RuntimeError:
@@ -167,7 +171,8 @@ async def connect(device, *, timeout: float = 6.0) -> BLEConnection:
         if conn_ref:
             conn_ref[0]._on_disconnect(client)
 
-    client = BleakClient(device, disconnected_callback=disconnected, services=[SERVICE_UUID], timeout=timeout)
+    client = BleakClient(device, disconnected_callback=disconnected, services=[SERVICE_UUID],
+                         winrt={"use_cached_services": False}, timeout=timeout)
     try:
         await client.connect()
         ctrl_rx = client.services.get_characteristic(CTRL_RX_UUID)
