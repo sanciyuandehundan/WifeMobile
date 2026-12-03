@@ -14,10 +14,11 @@ import soxr
 from cryptography.exceptions import InvalidTag
 from wife_addon import WifeError
 
-from . import relay_capture, usbmux
-from .relay_wire import BED, CONTROL, MEDIA, SCRIPT, WIFE, WIFE_STEREO, Opus, USB, fields, metadata, record
+from . import ble, relay_capture, usbmux
+from .relay_wire import BED, CONTROL, MEDIA, SCRIPT, WIFE, WIFE_STEREO, BLE, Opus, USB, fields, metadata, record
 
 logger = logging.getLogger("mobile.relay")
+PRIORITIES = {"usb": 2, "bluetooth": 1, "wireless": 0}
 
 
 class Wireless:
@@ -43,11 +44,31 @@ class Wireless:
 
 @dataclass(eq=False)
 class Path:
-    wire: USB | Wireless
-    usb: bool
+    wire: USB | BLE | Wireless
+    kind: str
     route: int
     ready: float = -100.
     fault: bool = False
+
+    @property
+    def usb(self) -> bool:
+        return self.kind == "usb"
+
+    @property
+    def bluetooth(self) -> bool:
+        return self.kind == "bluetooth"
+
+    @property
+    def raw_pcm(self) -> bool:
+        return self.kind == "usb"
+
+    @property
+    def dedicated(self) -> bool:
+        return self.kind in ("usb", "bluetooth")
+
+    @property
+    def priority(self) -> int:
+        return PRIORITIES[self.kind]
 
     def send(self, track, stream=0, sample=0, payload=b"", *, reliable=False):
         return self.wire.send(record(track, self.route, stream, sample, payload), reliable=reliable)
@@ -60,7 +81,7 @@ class PCM:
     def __init__(self, path, sid, rate, channels, track):
         self.path, self.sid, self.rate, self.channels, self.track = path, sid, rate, channels, track
         self.converter = (soxr.ResampleStream(rate, 48000, channels, dtype="int16") if rate != 48000 else None)
-        self.opus = None if path.usb else Opus(channels)
+        self.opus = None if path.raw_pcm else Opus(channels)
         self.pending = bytearray()
         self.sample = 0
         self.total = 0
@@ -97,7 +118,8 @@ class Relay:
         self.changed = asyncio.Event()
 
     def start(self):
-        self.tasks = [asyncio.create_task(self._usb()), asyncio.create_task(self._watch())]
+        self.tasks = [asyncio.create_task(self._usb()), asyncio.create_task(self._bluetooth()),
+                      asyncio.create_task(self._watch())]
 
     async def stop(self):
         for task in self.tasks:
@@ -105,8 +127,10 @@ class Relay:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await self._switch(None)
 
-    def _new_path(self, wire, usb):
-        path = Path(wire, usb, secrets.randbits(52))
+    def _new_path(self, wire, kind):
+        if isinstance(kind, bool):
+            kind = "usb" if kind else "wireless"
+        path = Path(wire, kind, secrets.randbits(52))
         self.paths.append(path)
         return path
 
@@ -127,7 +151,7 @@ class Relay:
                     try:
                         reader, writer = await asyncio.wait_for(usbmux.connect(device), 1)
                         wire = await asyncio.wait_for(USB.authenticate(reader, writer, self.devices()), 2)
-                        path = self._new_path(wire, True)
+                        path = self._new_path(wire, "usb")
                         path.control("offer")
                         while path in self.paths:
                             data = await asyncio.wait_for(wire.receive(), 3)
@@ -141,13 +165,41 @@ class Relay:
                             self._remove(path)
             await asyncio.sleep(1.5)
 
+    async def _bluetooth(self):
+        while True:
+            if (self.settings.get("relay_endpoint") and self.settings.get("relay_bluetooth", True)
+                    and self.devices() and ble.available() and not any(p.usb for p in self.paths)):
+                found = await ble.devices(timeout=2.0)
+                for device in found:
+                    if not self.settings.get("relay_bluetooth", True) or any(p.usb for p in self.paths):
+                        break
+                    conn = wire = path = None
+                    try:
+                        conn = await asyncio.wait_for(ble.connect(device), 6)
+                        wire = await asyncio.wait_for(BLE.authenticate(conn, self.devices()), 4)
+                        path = self._new_path(wire, "bluetooth")
+                        path.control("offer")
+                        while path in self.paths and self.settings.get("relay_bluetooth", True):
+                            data = await asyncio.wait_for(wire.receive(), 3)
+                            self._receive(path, data)
+                    except (OSError, EOFError, asyncio.TimeoutError, ValueError, InvalidTag, KeyError):
+                        pass
+                    finally:
+                        if path is not None:
+                            self._remove(path)
+                        if wire is not None:
+                            await wire.aclose()
+                        elif conn is not None:
+                            await conn.aclose()
+            await asyncio.sleep(2.0)
+
     def wireless(self, phone, data):
-        path = next((p for p in self.paths if not p.usb and p.wire.session is phone.session), None)
+        path = next((p for p in self.paths if p.kind == "wireless" and p.wire.session is phone.session), None)
         if path is not None:
             self._receive(path, data)
 
     def listen(self, phone, on):
-        path = next((p for p in self.paths if not p.usb and p.wire.session is phone.session), None)
+        path = next((p for p in self.paths if p.kind == "wireless" and p.wire.session is phone.session), None)
         if not on:
             if path is not None:
                 self._remove(path)
@@ -160,18 +212,18 @@ class Relay:
                 return
             wire = Wireless(phone, lambda: self.settings.get("relay_remote", False))
             if wire.allowed():
-                self._new_path(wire, False).control("offer")
+                self._new_path(wire, "wireless").control("offer")
 
     def ended(self, session):
         for path in list(self.paths):
-            if not path.usb and path.wire.session is session:
+            if path.kind == "wireless" and path.wire.session is session:
                 self._remove(path)
 
     def forget(self, device):
         for path in list(self.paths):
             if path.wire.device is device:
                 self._remove(path)
-                if path.usb:
+                if path.dedicated:
                     path.wire.close()
 
     def _receive(self, path, data):
@@ -211,14 +263,16 @@ class Relay:
             path.control("sleep", on=bool(state.get("active")))
 
     def _choose(self, now):
+        bt_enabled = self.settings.get("relay_bluetooth", True)
         candidates = [p for p in self.paths if not p.fault and now - p.ready < 2.5
                       and self.devices().get(p.wire.device.dev) is p.wire.device
-                      and (p.usb or p.wire.allowed())]
-        if not self.settings.get("relay_endpoint"):
+                      and (p.usb or (p.bluetooth and bt_enabled) or (p.kind == "wireless" and p.wire.allowed()))]
+        if not self.settings.get("relay_endpoint") or not candidates:
             return None
-        if self.active in candidates and (self.active.usb or not any(p.usb for p in candidates)):
+        best = max(p.priority for p in candidates)
+        if self.active in candidates and self.active.priority == best:
             return self.active
-        return next((p for p in candidates if p.usb), candidates[0] if candidates else None)
+        return next(p for p in candidates if p.priority == best)
 
     async def _watch(self):
         endpoint = None
@@ -284,12 +338,12 @@ class Relay:
         logger.warning("电脑音频中转停止：%s", note)
         path.control("error", note=note)
         await self._switch(None)
-        if path.usb:
+        if path.dedicated:
             path.wire.close()
 
     async def _media(self, path, process):
         try:
-            opus = None if path.usb else Opus(2)
+            opus = None if path.raw_pcm else Opus(2)
             for sample in itertools.count(0, relay_capture.FRAME):
                 pcm = await process.stdout.readexactly(relay_capture.BYTES)
                 if not path.send(MEDIA, sample=sample, payload=opus.encode(pcm) if opus else pcm):
@@ -336,7 +390,7 @@ class Relay:
             if stream.path.control("end", sid, stream.total):
                 return
         if stream is not None:
-            if not stream.path.usb:
+            if not stream.path.raw_pcm:
                 stream.path.send(CONTROL, sid, payload=metadata({"action": "cancel"}))
             stream.path.control("cancel", sid)
             if stream.track == BED:

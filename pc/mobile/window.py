@@ -66,7 +66,10 @@ class Window(AddonWindow):
         self._endpoints()
         self.endpoint.currentIndexChanged.connect(self._select_endpoint)
         relay.add_row(control_row("采集的 Windows 播放设备", "在手机开启中转后，只采集这里选定的设备。", self.endpoint))
-        remote = toggle_row(relay, "允许公网 IPv6 中转", "关闭时只通过 USB 或本地网络发送电脑音频。",
+        bluetooth = toggle_row(relay, "允许蓝牙中转", "不插 USB 线时，用低功耗蓝牙自动连接配对过的 iPhone（音频经 Opus 压缩）。",
+                               bool(bridge.store.settings.get("relay_bluetooth", True)))
+        bluetooth.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_bluetooth=on)))
+        remote = toggle_row(relay, "允许公网 IPv6 中转", "关闭时只通过 USB、蓝牙或本地网络发送电脑音频。",
                             bool(bridge.store.settings.get("relay_remote")))
         remote.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_remote=on)))
 

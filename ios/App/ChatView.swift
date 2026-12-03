@@ -207,7 +207,7 @@ private struct ComputerAudioView: View {
                         Toggle("转到 AirPods", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
                             .tint(P.accent).disabled(wife.inCall || !wife.paired)
                         Text(relay.status).font(.footnote).foregroundStyle(P.muted)
-                        Text("电脑上选好要转发的播放设备。插线优先，拔线后自动换到无线。")
+                        Text("电脑上选好要转发的播放设备。支持 USB、蓝牙直连和无线，插线优先，拔线后自动切换。")
                             .font(.footnote).foregroundStyle(P.muted)
                     }
                     Card {

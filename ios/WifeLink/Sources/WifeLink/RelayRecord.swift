@@ -8,6 +8,7 @@ public struct RelayRecord {
 
     public static let limit = 16384
     public static let hello = Data("WMR1".utf8)
+    public static let bleHello = Data("WMB1".utf8)
     public let track: Track
     public let route: UInt64
     public let stream: UInt64
@@ -44,5 +45,34 @@ public struct RelayRecord {
     public static func usbKeys(_ key: Curve25519.KeyAgreement.PrivateKey, peer: Data, link: Data,
                                hello: Data, phone: Data) throws -> Data {
         Crypto.hk(try Crypto.agree(key, peer) + link, Data("relay/usb/1".utf8) + hello + phone, 64)
+    }
+
+    public static func bleKeys(_ key: Curve25519.KeyAgreement.PrivateKey, peer: Data, link: Data,
+                               hello: Data, phone: Data) throws -> Data {
+        Crypto.hk(try Crypto.agree(key, peer) + link, Data("relay/ble/1".utf8) + hello + phone, 64)
+    }
+}
+
+public struct ReplayWindow {
+    public private(set) var highest: UInt64 = 0
+    public private(set) var mask: UInt64 = 0
+
+    public init() {}
+
+    public func isFresh(_ seq: UInt64) -> Bool {
+        guard seq > 0 else { return false }
+        if seq > highest { return true }
+        let delta = highest - seq
+        return delta < 64 && (mask & (UInt64(1) << delta)) == 0
+    }
+
+    public mutating func accept(_ seq: UInt64) {
+        if seq > highest {
+            let shift = seq - highest
+            mask = shift < 64 ? ((mask << shift) | 1) : 1
+            highest = seq
+        } else {
+            mask |= UInt64(1) << (highest - seq)
+        }
     }
 }

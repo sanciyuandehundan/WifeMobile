@@ -32,4 +32,29 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(ring_position(ring) - base, 480)
         XCTAssertEqual(Set(out), [-0.5])
     }
+
+    func testBLEKeysAndReplayWindow() throws {
+        let (aPriv, aPub) = Crypto.x25519()
+        let (bPriv, bPub) = Crypto.x25519()
+        let link = Data(0..<32)
+        let hello = RelayRecord.bleHello + aPub
+        let pcKeys = try RelayRecord.bleKeys(aPriv, peer: bPub, link: link, hello: hello, phone: bPub)
+        let phoneKeys = try RelayRecord.bleKeys(bPriv, peer: aPub, link: link, hello: hello, phone: bPub)
+        XCTAssertEqual(pcKeys.count, 64)
+        XCTAssertEqual(pcKeys, phoneKeys)
+
+        var window = ReplayWindow()
+        XCTAssertFalse(window.isFresh(0))
+        XCTAssertTrue(window.isFresh(1))
+        window.accept(1)
+        XCTAssertFalse(window.isFresh(1))
+        XCTAssertTrue(window.isFresh(5))
+        window.accept(5)
+        XCTAssertTrue(window.isFresh(3))
+        window.accept(3)
+        XCTAssertFalse(window.isFresh(3))
+        window.accept(70)
+        XCTAssertFalse(window.isFresh(6))
+        XCTAssertTrue(window.isFresh(7))
+    }
 }

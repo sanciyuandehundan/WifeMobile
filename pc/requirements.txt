@@ -1,5 +1,6 @@
 # .venv 用 ../../WifeBody/tools/python310 建：python -m venv .venv
 av
+bleak
 cryptography
 numpy
 psutil

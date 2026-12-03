@@ -13,12 +13,13 @@ final class ComputerAudio: ObservableObject {
     @Published var bedVolume = 0.6 { didSet { mixer.bedGain = Float(bedVolume) } }
     var muted = false { didSet { mixer.muted = muted } }
 
-    private enum Via: Hashable { case usb, wireless }
+    private enum Via: Int, Hashable { case wireless = 0, bluetooth = 1, usb = 2 }
     private struct Route: Equatable {
         let via: Via
         let token: UInt64
     }
     private let usb: RelayUSB
+    private let ble: RelayBLE
     private let mixer = RelayMixer()
     private var effect: AVAudioUnit?
     private var creatingEffect = false
@@ -39,8 +40,11 @@ final class ComputerAudio: ObservableObject {
 
     init(vault: Vault) {
         usb = RelayUSB(vault: vault)
+        ble = RelayBLE(vault: vault)
         usb.record = { [weak self] in self?.receive($0, via: .usb) }
         usb.disconnected = { [weak self] in self?.lost(.usb) }
+        ble.record = { [weak self] in self?.receive($0, via: .bluetooth) }
+        ble.disconnected = { [weak self] in self?.lost(.bluetooth) }
         mixer.report = { [weak self] stream, sample, whole, final in
             guard let self, let active = self.active else { return }
             self.send(active, final ? "played" : "progress", stream: stream, sample: sample, info: ["whole": whole])
@@ -73,11 +77,13 @@ final class ComputerAudio: ObservableObject {
             timer?.cancel()
             timer = nil
             usb.stop()
+            ble.stop()
             wantsBed = false
             return
         }
         status = "等电脑连接"
-        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用无线" }
+        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用蓝牙或无线" }
+        ble.start()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -210,6 +216,7 @@ final class ComputerAudio: ObservableObject {
         let record = RelayRecord(.control, route: to.token, stream: stream, sample: sample, payload: data)
         switch to.via {
         case .usb: usb.send(record)
+        case .bluetooth: ble.send(record)
         case .wireless:
             if action == "played" || action == "sleep" {
                 session?.confirmRelay(record.bytes)
@@ -236,12 +243,12 @@ final class ComputerAudio: ObservableObject {
         guard offered[via] == path else { return }
         switch action {
         case "active":
-            guard mixer.running, active?.via != .usb || via == .usb else { return }
+            guard mixer.running, (active?.via.rawValue ?? -1) <= via.rawValue else { return }
             if active != path {
                 clear()
-                mixer.reset(wifi: via == .wireless)
+                mixer.reset(wifi: via != .usb)
                 active = path
-                status = via == .usb ? "USB 中转中" : "无线中转中"
+                status = via == .usb ? "USB 中转中" : via == .bluetooth ? "蓝牙中转中" : "无线中转中"
                 if wantsBed { send(path, "sleep", info: ["on": true]) }
             }
             lastPulse = ProcessInfo.processInfo.systemUptime
