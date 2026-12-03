@@ -10,7 +10,7 @@ struct SettingsView: View {
     @State var enrolling = false
     @State private var clearingChat = false
     @State private var chatToClear = ""
-    @State private var archived = false
+    @State private var archivedChat: Chat? = nil
 
     var body: some View {
         if enrolling {
@@ -66,7 +66,7 @@ struct SettingsView: View {
                             Text("只会删除这部手机上当前角色的消息、语音和照片，无法撤销。")
                         }
                         if wife.chat.hasArchive {
-                            Button("查看旧版聊天记录") { archived = true }.foregroundStyle(P.accent)
+                            Button("查看旧版聊天记录") { archivedChat = wife.chat.store(for: "legacy") }.foregroundStyle(P.accent)
                         }
                     }
                     Card {
@@ -103,7 +103,9 @@ struct SettingsView: View {
         .confirmationDialog("清掉手机上录的声纹？", isPresented: $clearing, titleVisibility: .visible) {
             Button("清掉", role: .destructive) { wife.clearVoiceprint() }
         }
-        .sheet(isPresented: $archived) { ArchivedChatView(chat: wife.chat.store(for: "legacy")) }
+        .sheet(isPresented: Binding(get: { archivedChat != nil }, set: { if !$0 { archivedChat = nil } })) {
+            if let archivedChat { ArchivedChatView(chat: archivedChat) }
+        }
         .sheet(isPresented: $scanning) {
             ScanSheet {
                 scanning = false
@@ -117,7 +119,7 @@ private struct ArchivedChatView: View {
     @EnvironmentObject var wife: Wife
     @Environment(\.dismiss) var dismiss
     @ObservedObject var player = Wife.shared.player
-    @State var looking: Item?
+    @State var looking: Item? = nil
     let chat: Chat
 
     var body: some View {
