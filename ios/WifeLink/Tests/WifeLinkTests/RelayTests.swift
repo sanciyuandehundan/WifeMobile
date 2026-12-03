@@ -1,5 +1,6 @@
 import AudioRing
 import Foundation
+import simd
 import XCTest
 import WifeLink
 
@@ -86,5 +87,26 @@ final class RelayTests: XCTestCase {
         window.accept(70)
         XCTAssertFalse(window.isFresh(6))
         XCTAssertTrue(window.isFresh(7))
+    }
+
+    func testWorldAnchorPreservesRoomAcrossHeadsetReconnect() {
+        var anchor = WorldAnchor()
+        anchor.anchorRoom(headYaw: 0.7, phoneWorldYaw: 0)
+        XCTAssertEqual(anchor.roomWorldYaw ?? 99, 0, accuracy: 1e-5)
+
+        let headInitial = simd_quatf(angle: 0.7, axis: SIMD3<Float>(0, 1, 0))
+        let orientedInitial = anchor.orientation(head: headInitial)
+        XCTAssertEqual(WorldAnchor.horizontalYaw(orientedInitial), 0, accuracy: 1e-4)
+
+        anchor.resetHeadOffset()
+        XCTAssertTrue(anchor.alignToRoom(headYaw: -1.2, phoneWorldYaw: -.pi / 2))
+        let headReconnected = simd_quatf(angle: -1.2, axis: SIMD3<Float>(0, 1, 0))
+        let orientedEast = anchor.orientation(head: headReconnected)
+        XCTAssertEqual(WorldAnchor.horizontalYaw(orientedEast), -.pi / 2, accuracy: 1e-4)
+
+        let tilted = simd_quatf(angle: -1.2, axis: SIMD3<Float>(0, 1, 0))
+            * simd_quatf(angle: 0.3, axis: SIMD3<Float>(1, 0, 0))
+        let forward = anchor.orientation(head: tilted).act(SIMD3<Float>(0, 0, -1))
+        XCTAssertEqual(forward.y, sinf(0.3), accuracy: 1e-4)
     }
 }

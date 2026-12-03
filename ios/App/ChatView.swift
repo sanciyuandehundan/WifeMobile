@@ -218,10 +218,16 @@ private struct ComputerAudioView: View {
                             ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
                         .pickerStyle(.segmented)
-                        Text(relay.tracking ? "正在跟随头部方向" : "头部方向暂不可用，保持固定定位")
+                        Text(relay.tracking
+                             ? (relay.roomAnchored ? "已按手机地磁锚定现实房间方向" : "正在跟随头部方向（建议先锚定房间正前方）")
+                             : "头部方向暂不可用，保持固定定位")
                             .font(.footnote).foregroundStyle(P.muted)
-                        Button("把现在的方向设为正前方") { relay.calibrate() }
+                        Button("把现在的方向设为房间正前方") { relay.calibrate() }
                             .disabled(!relay.tracking).tint(P.accent)
+                        if relay.roomAnchored {
+                            Button("用手机对齐现实方向") { relay.alignToRoom() }
+                                .disabled(!relay.tracking).tint(P.accent)
+                        }
                     }
                     Card {
                         slider("电脑媒体", $relay.mediaVolume)
@@ -235,6 +241,7 @@ private struct ComputerAudioView: View {
             }
         }
         .background(P.window.ignoresSafeArea())
+        .onAppear { relay.prepareAnchorPanel() }
     }
 
     private func slider(_ title: String, _ volume: Binding<Double>) -> some View {

@@ -6,6 +6,7 @@ final class ComputerAudio: ObservableObject {
     @Published private(set) var enabled = false
     @Published private(set) var status = "没开"
     @Published private(set) var tracking = false
+    @Published private(set) var roomAnchored = false
     @Published private(set) var settling = false
     @Published var profile = HeadPose.Profile.desk { didSet { mixer.pose.profile = profile } }
     @Published var mediaVolume = 0.8 { didSet { mixer.mediaGain = Float(mediaVolume) } }
@@ -146,11 +147,27 @@ final class ComputerAudio: ObservableObject {
         }
     }
 
+    func prepareAnchorPanel() {
+        mixer.pose.requestCompassWindow(seconds: 5)
+        roomAnchored = mixer.pose.hasRoomAnchor
+    }
+
     func calibrate() {
         if mixer.pose.calibrate() {
+            roomAnchored = mixer.pose.hasRoomAnchor
             if let active { send(active, "calibrate", info: ["position": profile.rawValue]) }
         } else {
-            status = "等耳机开始提供头部方向，再归零"
+            status = "等耳机开始提供头部方向，再锚定正前方"
+        }
+    }
+
+    func alignToRoom() {
+        if mixer.pose.alignToRoom() {
+            status = "已用手机罗盘重新对齐现实方向"
+        } else if !mixer.pose.hasRoomAnchor {
+            status = "先点一次「把现在的方向设为房间正前方」"
+        } else {
+            status = "正在读取手机地磁方向，请远离强磁再试一次"
         }
     }
 
@@ -310,5 +327,6 @@ final class ComputerAudio: ObservableObject {
         }
         mixer.tick()
         if tracking != mixer.pose.tracking { tracking = mixer.pose.tracking }
+        if roomAnchored != mixer.pose.hasRoomAnchor { roomAnchored = mixer.pose.hasRoomAnchor }
     }
 }

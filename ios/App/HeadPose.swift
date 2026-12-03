@@ -1,62 +1,152 @@
 import AVFoundation
 import CoreMotion
 import simd
+import WifeLink
 
 final class HeadPose {
     enum Profile: String, CaseIterable { case desk = "桌前", bed = "床上" }
+
     private let motion = CMHeadphoneMotionManager()
+    private let phoneMotion = CMMotionManager()
     private let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var reading: simd_quatf?
     private var stamp: TimeInterval = -1
     private var received: TimeInterval = -100
+    private var compassStopAt: TimeInterval = 0
+    private var phoneYaw: Float?
+    private var phoneYawAt: TimeInterval = -100
     private(set) var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private(set) var tracking = false
+    private(set) var compassReady = false
     var profile: Profile = .desk { didSet { load() } }
-    private var zero: simd_quatf?
+    private var anchor = WorldAnchor()
+
+    var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil }
 
     init() { load() }
 
-    private var key: String { "relayHeadZero-" + (profile == .desk ? "desk" : "bed") }
+    private var compassKey: String { "relayRoomWorldYaw-" + (profile == .desk ? "desk" : "bed") }
 
     private func load() {
-        if let values = UserDefaults.standard.array(forKey: key) as? [NSNumber], values.count == 4 {
-            zero = simd_quatf(vector: SIMD4(values[0].floatValue, values[1].floatValue,
-                                            values[2].floatValue, values[3].floatValue))
-        } else {
-            zero = nil
+        let saved = UserDefaults.standard.object(forKey: compassKey) as? NSNumber
+        anchor = WorldAnchor(roomWorldYaw: saved?.floatValue)
+        if saved != nil { requestCompassWindow(seconds: 4) }
+    }
+
+    func requestCompassWindow(seconds: TimeInterval = 4) {
+        let now = ProcessInfo.processInfo.systemUptime
+        compassStopAt = max(compassStopAt, now + seconds)
+        startPhoneCompassIfNeeded()
+    }
+
+    private func startPhoneCompassIfNeeded() {
+        guard phoneMotion.isDeviceMotionAvailable else { return }
+        let frames = CMMotionManager.availableAttitudeReferenceFrames()
+        guard frames.contains(.xMagneticNorthZVertical) else { return }
+        if !phoneMotion.isDeviceMotionActive {
+            phoneMotion.deviceMotionUpdateInterval = 1.0 / 20.0
+            phoneMotion.startDeviceMotionUpdates(using: .xMagneticNorthZVertical)
         }
     }
 
+    private func stopPhoneCompass() {
+        if phoneMotion.isDeviceMotionActive { phoneMotion.stopDeviceMotionUpdates() }
+        compassStopAt = 0
+    }
+
+    private func samplePhoneCompass(now: TimeInterval) {
+        guard phoneMotion.isDeviceMotionActive else {
+            compassReady = now - phoneYawAt < 3
+            return
+        }
+        if let sample = phoneMotion.deviceMotion, sample.magneticField.accuracy != .uncalibrated {
+            let q = sample.attitude.quaternion
+            let quat = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
+            if let yaw = WorldAnchor.phoneWorldYaw(quaternion: quat, gravityZ: Float(sample.gravity.z)) {
+                phoneYaw = yaw
+                phoneYawAt = now
+            }
+        }
+        compassReady = now - phoneYawAt < 3
+        if now >= compassStopAt {
+            stopPhoneCompass()
+        }
+    }
+
+    private func freshPhoneYaw(now: TimeInterval) -> Float? {
+        now - phoneYawAt < 3 ? phoneYaw : nil
+    }
+
+    /// Anchors the current facing direction as the real room's forward axis (persists magnetic-north reference).
     func calibrate() -> Bool {
         guard tracking, let reading else { return false }
-        zero = reading
-        UserDefaults.standard.set([reading.vector.x, reading.vector.y, reading.vector.z, reading.vector.w], forKey: key)
+        let now = ProcessInfo.processInfo.systemUptime
+        requestCompassWindow(seconds: 3)
+        samplePhoneCompass(now: now)
+        let worldYaw = freshPhoneYaw(now: now)
+        anchor.anchorRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
+        if let saved = anchor.roomWorldYaw {
+            UserDefaults.standard.set(saved, forKey: compassKey)
+        }
         return true
+    }
+
+    /// Re-aligns a drifted or reconnected headset to the anchored room using the phone's current magnetic heading.
+    func alignToRoom() -> Bool {
+        guard tracking, let reading else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        requestCompassWindow(seconds: 3)
+        samplePhoneCompass(now: now)
+        guard let worldYaw = freshPhoneYaw(now: now) else { return false }
+        return anchor.alignToRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
     }
 
     func stop() {
         motion.stopDeviceMotionUpdates()
+        stopPhoneCompass()
         stamp = -1
         received = -100
+        phoneYaw = nil
+        phoneYawAt = -100
+        compassReady = false
         tracking = false
+        anchor.resetHeadOffset()
     }
 
     func update(_ node: AVAudioEnvironmentNode) {
         let permission = CMHeadphoneMotionManager.authorizationStatus()
         if permission != .denied && permission != .restricted,
-           motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive { motion.startDeviceMotionUpdates() }
+           motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive {
+            motion.startDeviceMotionUpdates()
+            if anchor.roomWorldYaw != nil { requestCompassWindow(seconds: 4) }
+        }
         let now = ProcessInfo.processInfo.systemUptime
+        samplePhoneCompass(now: now)
+        let wasTracking = tracking
         if let sample = motion.deviceMotion, sample.timestamp != stamp {
             stamp = sample.timestamp
             received = now
             let q = sample.attitude.quaternion
-            // Core Motion's z-up frame becomes the audio engine's y-up frame.
-            reading = simd_quatf(ix: Float(q.x), iy: Float(q.z), iz: -Float(q.y), r: Float(q.w))
+            reading = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
         }
         tracking = motion.isDeviceMotionAvailable && now - received < 0.40
-        if tracking && zero == nil { zero = reading }
-        let relative = (tracking ? reading : nil).flatMap { q in zero.map { $0.inverse * q } } ?? identity
-        orientation = simd_slerp(orientation, relative, 0.14)
+        if !tracking && wasTracking {
+            anchor.resetHeadOffset()
+        }
+        let target: simd_quatf
+        if tracking, let reading {
+            let headYaw = WorldAnchor.horizontalYaw(reading)
+            if !anchor.hasHeadOffset {
+                if anchor.roomWorldYaw != nil && freshPhoneYaw(now: now) == nil && !phoneMotion.isDeviceMotionActive {
+                    requestCompassWindow(seconds: 3)
+                }
+                anchor.seedIfNeeded(headYaw: headYaw, phoneWorldYaw: freshPhoneYaw(now: now))
+            }
+            target = anchor.orientation(head: reading)
+        } else {
+            target = identity
+        }
+        orientation = simd_slerp(orientation, target, 0.14)
         let forward = orientation.act(SIMD3<Float>(0, 0, -1))
         let up = orientation.act(SIMD3<Float>(0, 1, 0))
         node.listenerVectorOrientation = AVAudio3DVectorOrientation(
