@@ -138,19 +138,23 @@ final class Player: ObservableObject {
     @Published private(set) var playing: String?
     private let audio = PhoneAudio.shared
     private var player: AVAudioPlayerNode?
+    private var ownsSession = false
 
-    func play(_ id: String, _ recording: Data, rate: Int32) {
+    func play(_ id: String, _ recording: Data, rate: Int32, mix: AVAudioMixerNode?) {
         stop()
         let samples = Recording.decode(recording, rate: rate)
         let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
         guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format,
             frameCapacity: AVAudioFrameCount(samples.count)), let out = buffer.floatChannelData?[0] else { return }
-        do { try audio.claim(.message) } catch { return }
+        ownsSession = mix == nil
+        if ownsSession {
+            do { try audio.claim(.message) } catch { return }
+        }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         for i in samples.indices { out[i] = Float(samples[i]) / 32768 }
         let player = AVAudioPlayerNode()
         audio.engine.attach(player)
-        audio.engine.connect(player, to: audio.engine.mainMixerNode, format: format)
+        audio.engine.connect(player, to: mix ?? audio.engine.mainMixerNode, format: format)
         self.player = player
         playing = id
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
@@ -158,7 +162,10 @@ final class Player: ObservableObject {
                 if let self, self.player === player { self.stop() }
             }
         }
-        do { try audio.engine.start(); player.play() } catch { stop() }
+        do {
+            if ownsSession { try audio.engine.start() }
+            player.play()
+        } catch { stop() }
     }
 
     func stop() {
@@ -166,8 +173,8 @@ final class Player: ObservableObject {
         self.player = nil
         playing = nil
         player.stop()
-        audio.engine.stop()
+        if ownsSession { audio.engine.stop() }
         audio.engine.detach(player)
-        audio.release(.message)
+        if ownsSession { audio.release(.message) }
     }
 }

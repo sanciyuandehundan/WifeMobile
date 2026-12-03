@@ -5,6 +5,7 @@
 typedef struct AudioRing AudioRing;
 AudioRing *ring_create(uint32_t rate, uint32_t channels, uint32_t target_ms);
 void ring_destroy(AudioRing *ring);
+void ring_set_target(AudioRing *ring, uint32_t target_ms);
 bool ring_write(AudioRing *ring, const float *samples, uint32_t frames);
 uint32_t ring_read(AudioRing *ring, float *left, float *right, uint32_t frames, bool live);
 void ring_finish(AudioRing *ring);

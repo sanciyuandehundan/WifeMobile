@@ -35,7 +35,7 @@ targets:
         NSMicrophoneUsageDescription: 打电话和发语音时用，你的声音传给电脑上的她。
         NSCameraUsageDescription: 扫电脑上的配对码，拍照片发给她。
         NSLocalNetworkUsageDescription: 在家时直接连电脑上的她。
-        NSBluetoothAlwaysUsageDescription: 用蓝牙直接接收电脑发来的声音，不依赖 USB 线或同一个 Wi-Fi。
+        NSBluetoothAlwaysUsageDescription: 用蓝牙直连配对的电脑，收发聊天消息和中转声音。
         NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里。
     settings:
       base:

@@ -31,7 +31,7 @@ class Bridge(QObject):
         self.store = Store(root / "data")
         self.loop = asyncio.new_event_loop()
         self.link = Link(self.store, on_session=self._connected, on_ended=self._ended,
-                         on_paired=self._paired, on_show=self.show.emit)
+                         on_paired=self._paired, on_show=self.show.emit, on_here=self._here_changed)
         self.her: Her | None = None                # made on the link's thread, which it runs on
 
     def start(self) -> None:
@@ -66,7 +66,8 @@ class Bridge(QObject):
                 logger.exception("和 Wife 绑定失败")
 
     async def _her(self) -> None:
-        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()), store=self.store)
+        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()), store=self.store,
+                       here=self.link.here, changed=self.changed.emit)
         self.her.start()
 
     def stop(self) -> None:
@@ -97,17 +98,25 @@ class Bridge(QObject):
         self.her.ended(session, device)
         self.changed.emit()
 
+    def _here_changed(self, message) -> None:
+        if self.her is not None:
+            self.her.here_changed(message)
+
     def phones(self) -> list[tuple[str, str]]:
         """(name, what it is doing) for each phone connected now."""
         def phones() -> list[tuple[str, str]]:
             her, out = self.her, []
+            active = her.relay.active
             for phone in her.phones.values():
                 if not phone.connected:
                     continue
-                if her.call is not None and her.call.phone is phone:
-                    out.append((phone.device.name, "通话中，" + ("在电脑旁" if her.call.near else "不在电脑前")))
-                else:
-                    out.append((phone.device.name, "开着 Wife" if phone.app == "open" else "在后台连着"))
+                via = "无线与蓝牙" if phone.wireless and phone.ble_connected else "无线" if phone.wireless else "蓝牙"
+                doing = via + "连着"
+                if active is not None and active.wire.device is phone.device:
+                    doing += "，" + {"usb": "USB", "wireless": "无线", "bluetooth": "蓝牙"}[active.kind] + "音频中转中"
+                elif her.call is not None and her.call.phone is phone:
+                    doing += "，通话中"
+                out.append((phone.device.name, doing))
             return out
         return self.run(phones)
 

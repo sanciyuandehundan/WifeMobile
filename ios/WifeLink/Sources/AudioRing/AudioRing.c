@@ -8,7 +8,8 @@
 
 struct AudioRing {
     float *samples;
-    uint32_t capacity, channels, target, maximum;
+    uint32_t rate, capacity, channels;
+    _Atomic uint32_t target;
     _Atomic uint64_t read, write, floor;
     _Atomic uint32_t underruns, dropped;
     atomic_bool finished;
@@ -18,10 +19,10 @@ struct AudioRing {
 AudioRing *ring_create(uint32_t rate, uint32_t channels, uint32_t target_ms) {
     AudioRing *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
+    r->rate = rate;
     r->capacity = rate / 2;
     r->channels = channels;
-    r->target = rate * target_ms / 1000;
-    r->maximum = rate * (target_ms + 25) / 1000;
+    atomic_init(&r->target, rate * target_ms / 1000);
     atomic_init(&r->read, 0);
     atomic_init(&r->write, 0);
     atomic_init(&r->floor, 0);
@@ -34,6 +35,10 @@ AudioRing *ring_create(uint32_t rate, uint32_t channels, uint32_t target_ms) {
 }
 
 void ring_destroy(AudioRing *r) { free(r->samples); free(r); }
+
+void ring_set_target(AudioRing *r, uint32_t target_ms) {
+    atomic_store_explicit(&r->target, r->rate * target_ms / 1000, memory_order_relaxed);
+}
 
 bool ring_write(AudioRing *r, const float *samples, uint32_t frames) {
     uint64_t write = atomic_load_explicit(&r->write, memory_order_relaxed);
@@ -59,20 +64,23 @@ uint32_t ring_read(AudioRing *r, float *left, float *right, uint32_t frames, boo
     }
     uint64_t write = atomic_load_explicit(&r->write, memory_order_acquire);
     uint64_t available = write - read;
-    if (live && available > r->maximum && available > frames + r->target) {
-        uint64_t discard = available - frames - r->target;
+    const uint32_t target = atomic_load_explicit(&r->target, memory_order_relaxed);
+    const uint32_t slack = r->rate * 25 / 1000;
+    const uint32_t maximum = target + (target > slack ? target : slack);
+    if (live && available > maximum && available > frames + target) {
+        uint64_t discard = available - frames - target;
         read += discard;
         available -= discard;
         atomic_fetch_add_explicit(&r->dropped, (uint32_t)discard, memory_order_relaxed);
     }
-    if (available >= r->target + frames || (!live && atomic_load_explicit(&r->finished, memory_order_acquire)))
+    if (available >= target + frames || (!live && atomic_load_explicit(&r->finished, memory_order_acquire)))
         r->primed = 1;
     uint32_t take = r->primed ? (available < frames ? (uint32_t)available : frames) : 0;
     uint32_t consume = take;
     if (live && take == frames && frames > 1) {
         // Different hardware clocks slowly fill or drain the ring. Spread a one-sample correction across this slice.
-        if (available > r->target + frames + r->target / 3) ++consume;
-        else if (available + r->target / 3 < r->target + frames) --consume;
+        if (available > target + frames + target / 3) ++consume;
+        else if (available + target / 3 < target + frames) --consume;
     }
     float *outputs[] = {left, right};
     for (uint32_t c = 0; c < r->channels; c++) {

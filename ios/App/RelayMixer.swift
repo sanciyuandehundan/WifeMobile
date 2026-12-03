@@ -95,19 +95,22 @@ final class RelayMixer {
 
         func write(_ data: Data?) -> Bool {
             var samples = [Float](repeating: 0, count: 480 * Int(lane.channels))
-            if let data {
-                if let decoder {
-                    let count = data.withUnsafeBytes { bytes in
+            if let decoder {
+                let count: Int32
+                if let data {
+                    count = data.withUnsafeBytes { bytes in
                         opus_decode_float(decoder, bytes.bindMemory(to: UInt8.self).baseAddress,
                                           Int32(data.count), &samples, 480, 0)
                     }
-                    guard count == 480 else { return false }
                 } else {
-                    guard data.count == samples.count * 2 else { return false }
-                    data.withUnsafeBytes { bytes in
-                        for i in samples.indices {
-                            samples[i] = Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32768
-                        }
+                    count = opus_decode_float(decoder, nil, 0, &samples, 480, 0)
+                }
+                guard count == 480 else { return false }
+            } else if let data {
+                guard data.count == samples.count * 2 else { return false }
+                data.withUnsafeBytes { bytes in
+                    for i in samples.indices {
+                        samples[i] = Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32768
                     }
                 }
             }
@@ -138,12 +141,14 @@ final class RelayMixer {
     private var limiter: AVAudioUnit?
     let pose = HeadPose()
     private(set) var running = false
+    var messageMix: AVAudioMixerNode? { running ? mix : nil }
     var report: (UInt64, UInt64, Bool, Bool) -> Void = { _, _, _, _ in }
     var mediaGain: Float = 0.8
     var wifeGain: Float = 0.8
     var bedGain: Float = 0.6
     var muted = false
     private var wifi = false
+    private var gapWait = 0.0
     private var lastProgress = 0.0
 
     func start(_ effect: AVAudioUnit) throws {
@@ -157,6 +162,7 @@ final class RelayMixer {
         limiter = effect
         environment.reverbParameters.enable = true
         environment.reverbParameters.loadFactoryReverbPreset(.mediumRoom)
+        environment.reverbParameters.level = -12
         environment.distanceAttenuationParameters.referenceDistance = 0.3
         environment.distanceAttenuationParameters.maximumDistance = 8
         engine.attach(environment)
@@ -169,6 +175,7 @@ final class RelayMixer {
             lane.node.volume = 0
         }
         wife.node.renderingAlgorithm = .HRTF
+        wife.node.reverbBlend = 0
         wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
         for node in foleyNodes {
             engine.attach(node)
@@ -206,8 +213,10 @@ final class RelayMixer {
         audio.release(.relay)
     }
 
-    func reset(wifi: Bool) {
+    func reset(wifi: Bool, bluetooth: Bool = false) {
         self.wifi = wifi
+        gapWait = bluetooth ? 0.045 : wifi ? 0.035 : 0
+        ring_set_target(media.ring, bluetooth ? 60 : wifi ? 35 : 20)
         for track in Array(streams.keys) { finish(track, whole: false) }
         early.removeAll()
         canceled.removeAll()
@@ -287,7 +296,7 @@ final class RelayMixer {
                 stream.gapAt = nil
             } else if !stream.queued.isEmpty || (stream.final ?? 0) > stream.expected {
                 if stream.gapAt == nil { stream.gapAt = now }
-                if now - stream.gapAt! < 0.018 { break }
+                if now - stream.gapAt! < gapWait { break }
                 if !stream.write(nil) { finish(track, whole: false); return }
                 stream.expected += 480
             } else {
@@ -312,6 +321,10 @@ final class RelayMixer {
             foley.filter { $0.key == stream.id }.forEach { $0.player.stop() }
             foley.removeAll { $0.key == stream.id }
         }
+        if track == .wife {
+            wife.node.reverbBlend = 0
+            wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
+        }
         _ = ring_clear(stream.lane.ring)
     }
 
@@ -331,7 +344,8 @@ final class RelayMixer {
                     voice.playedEvents.removeAll()
                     let room = sheet.script.roomMeters.first ?? 4
                     environment.reverbParameters.loadFactoryReverbPreset(room < 3.5 ? .smallRoom : .mediumRoom)
-                    wife.node.reverbBlend = sheet.script.reverb * 100
+                    environment.reverbParameters.level = -12
+                    wife.node.reverbBlend = min(0.35, max(0, sheet.script.reverb))
                 }
                 let sample = Int(Double(voice.played - sheet.at) * Double(sheet.script.rate) / sceneRate)
                 let position = sheet.script.position(sample, head: pose.orientation)

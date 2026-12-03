@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import WifeLink
 
-/// Direct Bluetooth Low Energy GATT peripheral for paired computer-audio relay (Opus frames + reliable control).
+/// The paired Bluetooth peripheral is shared by chat and computer audio.
 final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     static let serviceUUID = CBUUID(string: "7b5c9f10-3e4a-4b2c-9d61-57494645424c")
     static let ctrlRXUUID = CBUUID(string: "7b5c9f11-3e4a-4b2c-9d61-57494645424c")
@@ -11,7 +11,10 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     static let audioRXUUID = CBUUID(string: "7b5c9f13-3e4a-4b2c-9d61-57494645424c")
 
     var record: (RelayRecord) -> Void = { _ in }
+    var received: ([String: Any]) -> Void = { _ in }
+    var connected: () -> Void = {}
     var disconnected: () -> Void = {}
+    private(set) var session = false
 
     private let vault: Vault
     private var manager: CBPeripheralManager?
@@ -24,6 +27,15 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     private var sessionToken: UInt64 = 0
     private var pending = Data()
     private var outboundBuffer = Data()
+    private var control: [RelayRecord] = []
+    private var messages: [Data] = []
+    private var messageBytes = 0
+    private var messageOffset = 0
+    private var messageID: UInt64 = 0
+    private var parts = RelayMessageParts()
+    private var route: UInt64 = 0
+    private var lastInbound = 0.0
+    private var timer: DispatchSourceTimer?
     private var outbound: SymmetricKey?
     private var inbound: SymmetricKey?
     private var sent: UInt64 = 0
@@ -39,9 +51,16 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         guard manager == nil else { return }
         serviceAdded = false
         manager = CBPeripheralManager(delegate: self, queue: .main)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 2, repeating: .seconds(2))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+        self.timer = timer
     }
 
     func stop() {
+        timer?.cancel()
+        timer = nil
         if let manager, manager.state == .poweredOn {
             manager.stopAdvertising()
             manager.removeAllServices()
@@ -52,23 +71,28 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         ctrlRX = nil
         ctrlTX = nil
         audioRX = nil
-        close(notifyDisconnected: false)
+        close()
     }
 
-    private func close(notifyDisconnected: Bool = true) {
+    private func close() {
         let hadCentral = central != nil
         central = nil
+        session = false
         sessionToken &+= 1
         pending.removeAll(keepingCapacity: true)
         outboundBuffer.removeAll(keepingCapacity: true)
+        control.removeAll()
+        messages.removeAll()
+        messageBytes = 0
+        messageOffset = 0
+        messageID = 0
+        parts = RelayMessageParts()
         outbound = nil
         inbound = nil
         sent = 0
         window = ReplayWindow()
         audioBadCount = 0
-        if hadCentral && notifyDisconnected {
-            disconnected()
-        }
+        if hadCentral { disconnected() }
     }
 
     private static func uint64(_ bytes: Data) -> UInt64 {
@@ -83,21 +107,35 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         try ChaChaPoly.Nonce(data: Data(count: 4) + seqData)
     }
 
-    private func enqueueOutbound(_ payload: Data) {
-        guard central != nil else { return }
-        let framed = RelayRecord.frame(payload)
-        guard outboundBuffer.count + framed.count <= 32768 else {
-            close()
-            return
-        }
-        outboundBuffer.append(framed)
-        flushOutbound()
+    private func tick() {
+        guard session else { return }
+        if ProcessInfo.processInfo.systemUptime - lastInbound > 8 { close(); return }
+        send(RelayRecord(.control, route: route, payload: JSON.data(["action": "ping"])))
     }
 
     private func flushOutbound() {
-        guard let manager, let central, let ctrlTX, !outboundBuffer.isEmpty else { return }
-        let maxLen = max(20, central.maximumUpdateValueLength)
-        while !outboundBuffer.isEmpty {
+        guard let manager, manager.state == .poweredOn, let central, let ctrlTX else { return }
+        let maxLen = central.maximumUpdateValueLength
+        while true {
+            if outboundBuffer.isEmpty {
+                let next: RelayRecord
+                if !control.isEmpty {
+                    next = control.removeFirst()
+                } else if let data = messages.first {
+                    if messageOffset == 0 { messageID += 1 }
+                    next = RelayMessageParts.part(data, stream: messageID, offset: messageOffset)
+                    messageOffset += next.payload.count
+                    if messageOffset == data.count {
+                        messageOffset = 0
+                        messageBytes -= data.count
+                        messages.removeFirst()
+                    }
+                } else {
+                    return
+                }
+                guard let packet = seal(next) else { close(); return }
+                outboundBuffer = RelayRecord.frame(packet)
+            }
             let chunkLen = min(maxLen, outboundBuffer.count)
             let chunk = Data(outboundBuffer.prefix(chunkLen))
             if manager.updateValue(chunk, for: ctrlTX, onSubscribedCentrals: [central]) {
@@ -108,17 +146,31 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         }
     }
 
-    func send(_ record: RelayRecord) {
-        guard let outbound else { return }
+    private func seal(_ record: RelayRecord) -> Data? {
+        guard let outbound else { return nil }
         sent += 1
         let seqData = Self.seqBytes(sent)
         guard let nonce = try? Self.nonce(seqData),
               let box = try? ChaChaPoly.seal(record.bytes, using: outbound, nonce: nonce,
-                                             authenticating: RelayRecord.bleHello + seqData) else {
-            close()
-            return
-        }
-        enqueueOutbound(seqData + box.ciphertext + box.tag)
+                                             authenticating: RelayRecord.bleHello + seqData) else { return nil }
+        return seqData + box.ciphertext + box.tag
+    }
+
+    func send(_ record: RelayRecord) {
+        guard outbound != nil, control.count < 64 else { return }
+        control.append(record)
+        flushOutbound()
+    }
+
+    @discardableResult
+    func message(_ message: [String: Any]) -> Bool {
+        guard session else { return false }
+        let data = JSON.data(message)
+        guard data.count <= RelayMessageParts.limit, messageBytes + data.count <= 2 * RelayMessageParts.limit else { return false }
+        messages.append(data)
+        messageBytes += data.count
+        flushOutbound()
+        return true
     }
 
     private func openRecord(_ packet: Data) -> RelayRecord? {
@@ -148,7 +200,24 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
                   let parsed = RelayRecord(plain) else { return false }
             window.accept(seq)
             audioBadCount = 0
-            record(parsed)
+            lastInbound = ProcessInfo.processInfo.systemUptime
+            if parsed.track == .message {
+                guard session else { return false }
+                do {
+                    if let data = try parts.receive(parsed) {
+                        guard let message = JSON.object(data) else { return false }
+                        received(message)
+                    }
+                } catch { return false }
+            } else {
+                record(parsed)
+                if !session, parsed.track == .control, let body = JSON.object(parsed.payload),
+                   body["action"] as? String == "offer", body["messages"] as? Bool == true {
+                    route = parsed.route
+                    session = true
+                    connected()
+                }
+            }
             return true
         }
         let saved = vault.load()
@@ -160,7 +229,9 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
                                                   hello: packet, phone: phone) else { return false }
         inbound = SymmetricKey(data: keys.prefix(32))
         outbound = SymmetricKey(data: keys.suffix(32))
-        enqueueOutbound(device + Crypto.seal(link, ["e": Crypto.b64(phone)], aad: packet + device))
+        outboundBuffer = RelayRecord.frame(device + Crypto.seal(link, ["e": Crypto.b64(phone), "messages": true],
+                                                               aad: packet + device))
+        flushOutbound()
         return true
     }
 
@@ -184,6 +255,7 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         guard peripheral === manager else { return }
         guard peripheral.state == .poweredOn else {
+            serviceAdded = false
             close()
             return
         }
@@ -202,7 +274,7 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        guard peripheral === manager, error == nil else {
+        guard peripheral === manager, peripheral.state == .poweredOn, error == nil else {
             serviceAdded = false
             return
         }

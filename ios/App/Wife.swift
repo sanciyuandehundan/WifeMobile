@@ -14,7 +14,13 @@ final class Wife: ObservableObject {
     @Published var paired = false
     @Published var computer = ""
     @Published var her = "她"
-    @Published var connected = false
+    @Published private(set) var avatar: UIImage?
+    @Published private(set) var connectionVia: String?
+    var connected: Bool { connectionVia != nil }
+    var connectionStatus: String {
+        if let via = connectionVia { return "已连上（\(via)）" }
+        return connecting ? "正在连接…" : "没连上"
+    }
     @Published var connecting = false
     @Published var awake: Bool?
     @Published var away = false
@@ -39,7 +45,10 @@ final class Wife: ObservableObject {
     }
     /// Connected in the background too, her words popping up at once (Stay: silence keeps iOS from stopping Wife).
     @Published var stayConnected = UserDefaults.standard.object(forKey: "stayConnected") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(stayConnected, forKey: "stayConnected") }
+        didSet {
+            UserDefaults.standard.set(stayConnected, forKey: "stayConnected")
+            if !front { background() }
+        }
     }
     @Published var voiceprints = 0
     @Published var enrolling = ""               // what the computer said about the last voiceprint recording
@@ -48,7 +57,21 @@ final class Wife: ObservableObject {
     let keep = Vault()
     let chat = Chat()
     let player = Player()
-    lazy var computerAudio = ComputerAudio(vault: keep)
+    lazy var computerAudio: ComputerAudio = {
+        let relay = ComputerAudio(vault: keep, ble: bluetooth)
+        relay.stopMessage = { [weak self] in self?.player.stop() }
+        return relay
+    }()
+    private lazy var bluetooth: RelayBLE = {
+        let ble = RelayBLE(vault: keep)
+        ble.received = { [weak self] in self?.heard($0) }
+        ble.connected = { [weak self] in self?.bluetoothConnected() }
+        ble.disconnected = { [weak self] in
+            self?.computerAudio.bluetoothEnded()
+            self?.updateConnection()
+        }
+        return ble
+    }()
     private let phoneAudio = PhoneAudio.shared
     lazy var link: WifeLink.Link = {                 // SwiftUI has a Link of its own
         let link = WifeLink.Link(keep: keep)
@@ -66,13 +89,17 @@ final class Wife: ObservableObject {
     private var fetching: BGAppRefreshTask?
     private var fetchQuiet: DispatchWorkItem?
     private var lastVoiceSent = Date.distantPast
+    private var sentItems = Set<String>()
+    private var avatarID = ""
+    private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("wife-avatar.jpg")
 
     init() {
         items = chat.items
         phoneAudio.beforeRecording = { [weak self] in
             guard let self else { return (.record, {}) }
             self.player.stop()
-            if self.computerAudio.enabled { return try self.computerAudio.parkForRecording() }
+            if self.computerAudio.enabled { return self.computerAudio.parkForRecording() }
             self.bedtime?.pausePlayback()
             return (.record, { [weak self] in self?.bedtime?.resumePlayback() })
         }
@@ -81,7 +108,7 @@ final class Wife: ObservableObject {
             guard let self, self.bedtime != nil,
                   change.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ==
                     AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-            self.session?.message(["type": "sleep", "on": false])
+            self.send(["type": "sleep", "on": false])
             self.stopBedtime()
             self.note = "耳机断开，哄睡停下了"
         }
@@ -91,7 +118,13 @@ final class Wife: ObservableObject {
         let saved = keep.load()
         paired = saved["key"] != nil
         computer = (saved["here"] as? [String: Any])?["name"] as? String ?? ""
-        if let name = (saved["card"] as? [String: Any])?["name"] as? String, !name.isEmpty { her = name }
+        let name = saved["her"] as? String ?? (saved["card"] as? [String: Any])?["name"] as? String ?? "她"
+        if her != name { her = name }
+        let id = saved["avatar_id"] as? String ?? ""
+        if id != avatarID {
+            avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
+            avatarID = avatar == nil ? "" : id
+        }
     }
 
     // ── in front, behind, woken by iOS ──
@@ -100,14 +133,16 @@ final class Wife: ObservableObject {
         front = true
         phoneAudio.stay(false)
         refresh()
+        updateBluetooth()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         guard paired else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         if let session {
             pace(session, 5)
-            session.message(["type": "hello", "app": "open", "sleep": true])
+            send(hello("open"))
             return
         }
+        send(hello("open"))
         work.async {
             if self.link.session == nil { self.link.reopen() }     // iOS may have taken the sockets back
             self.link.whereIs()                                      // at home: learn the computer's addresses
@@ -118,29 +153,24 @@ final class Wife: ObservableObject {
     func background() {
         front = false
         scheduleFetch()
+        updateBluetooth()
         guard !inCall else { return }
-        if computerAudio.enabled {
-            if let session {
-                pace(session, 45)
-                session.message(["type": "hello", "app": "standby", "sleep": true])
-            }
-            if stayConnected { phoneAudio.stay(true) }
-            return
-        }
-        if bedtime != nil, let session {
-            pace(session, 45)
-            session.message(["type": "hello", "app": "standby", "sleep": true])
-            return
-        }
-        guard paired, stayConnected else {
+        guard paired, stayConnected || computerAudio.enabled || bedtime != nil else {
+            phoneAudio.stay(false)
             retry?.cancel()
             session?.hangUp()
             return
         }
-        phoneAudio.stay(true)
-        if let session {
-            pace(session, 45)
-            session.message(["type": "hello", "app": "standby", "sleep": true])
+        phoneAudio.stay(stayConnected)
+        if let session { pace(session, 45) }
+        send(hello("standby"))
+    }
+
+    private func updateBluetooth() {
+        if paired && (front || stayConnected || computerAudio.enabled) {
+            bluetooth.start()
+        } else {
+            bluetooth.stop()
         }
     }
 
@@ -160,7 +190,7 @@ final class Wife: ObservableObject {
     func fetch(_ task: BGAppRefreshTask) {
         scheduleFetch()
         DispatchQueue.main.async {
-            guard self.paired, !self.front, self.session == nil else {
+            guard self.paired, !self.front, !self.connected else {
                 task.setTaskCompleted(success: true)
                 return
             }
@@ -191,6 +221,39 @@ final class Wife: ObservableObject {
 
     // ── the session ──
 
+    private func hello(_ app: String) -> [String: Any] {
+        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID]
+    }
+
+    @discardableResult
+    private func send(_ message: [String: Any]) -> Bool {
+        if let session, !session.closed {
+            session.message(message)
+            return true
+        }
+        return bluetooth.message(message)
+    }
+
+    private func updateConnection() {
+        let wifi = session?.closed == false
+        let via: String? = bluetooth.session ? (wifi ? "无线与蓝牙" : "蓝牙") : (wifi ? "无线" : nil)
+        if connectionVia != via { connectionVia = via }
+        if connected && note == "确认电脑上的 Wife 开着，再连一次。" { note = "" }
+        if !connected {
+            sleepAvailable = false
+            typing = ""
+            sentItems.removeAll()
+        }
+    }
+
+    private func bluetoothConnected() {
+        updateConnection()
+        if session == nil {
+            sentItems.removeAll()
+            bluetooth.message(hello(front ? "open" : "standby"))
+        }
+    }
+
     func connect() {
         guard paired, session == nil, !connecting else { return }
         connecting = true
@@ -213,7 +276,7 @@ final class Wife: ObservableObject {
             DispatchQueue.main.async {
                 self.connecting = false
                 guard let made else {
-                    self.note = "确认电脑上的 Wife 开着，再连一次。"
+                    if !self.connected { self.note = "确认电脑上的 Wife 开着，再连一次。" }
                     if self.fetching != nil { self.fetched() } else { self.retryLater() }
                     return
                 }
@@ -225,10 +288,11 @@ final class Wife: ObservableObject {
     private func opened(_ session: Session, app: String) {
         self.session = session
         computerAudio.setSession(session)
-        connected = true
+        updateConnection()
+        sentItems.removeAll()
         note = ""
         attempts = 0
-        session.message(["type": "hello", "app": app, "sleep": true])
+        session.message(hello(app))
         let ticker = DispatchSource.makeTimerSource(queue: work)
         ticker.schedule(deadline: .now(), repeating: .milliseconds(100))
         ticker.setEventHandler { session.tick() }
@@ -243,16 +307,16 @@ final class Wife: ObservableObject {
         self.session = nil
         computerAudio.setSession(nil)
         link.ended()
-        connected = false
-        sleepAvailable = false
+        updateConnection()
+        sentItems.removeAll()
         stopBedtime()
-        typing = ""
         if inCall { stopCall(tell: false) }
+        send(hello(front ? "open" : "standby"))
         if fetching != nil { fetched() } else { retryLater() }
     }
 
     private func retryLater() {
-        guard front || stayConnected, paired else { return }
+        guard front || stayConnected || computerAudio.enabled, paired else { return }
         attempts += 1
         let wait = [2.0, 5, 10, 30][min(attempts - 1, 3)]
         let again = DispatchWorkItem { [weak self] in self?.connect() }
@@ -272,8 +336,26 @@ final class Wife: ObservableObject {
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             voiceprints = (message["voiceprint"] as? NSNumber)?.intValue ?? voiceprints
-            if let name = message["name"] as? String, !name.isEmpty { her = name }
-            if awake == true { resend() }
+            if let name = message["name"] as? String, !name.isEmpty, name != her || keep.load()["her"] == nil {
+                keep.update { $0["her"] = name }
+                her = name
+            }
+            if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
+                clearAvatar()
+            }
+            if awake == true { resend() } else { sentItems.removeAll() }
+        case "avatar":
+            guard let id = message["id"] as? String, !id.isEmpty, id != avatarID,
+                  let jpeg = (message["jpeg"] as? String).flatMap(Crypto.unb64),
+                  let image = UIImage(data: jpeg) else { return }
+            do {
+                try jpeg.write(to: avatarFile, options: .atomic)
+                keep.update { $0["avatar_id"] = id }
+                avatarID = id
+                avatar = image
+            } catch {
+                note = "头像没能保存"
+            }
         case "sleep":
             if message["on"] as? Bool == true {
                 startBedtime()
@@ -293,12 +375,16 @@ final class Wife: ObservableObject {
         case "got":
             for id in message["ids"] as? [String] ?? [] {
                 chat.update(id) { $0.pending = false }
+                sentItems.remove(id)
             }
             items = chat.items
+            if awake == true { resend() }
         case "reply":
             typing = message["final"] as? Bool == true ? "" : message["text"] as? String ?? ""
         case "cancel":
             typing = ""
+        case "call":
+            if let reason = message["note"] as? String { note = reason }
         case "voiceprint":
             voiceprints = (message["count"] as? NSNumber)?.intValue ?? voiceprints
             enrolling = message["error"] as? String ?? "电脑记下了"
@@ -312,30 +398,38 @@ final class Wife: ObservableObject {
         }
     }
 
+    private func clearAvatar() {
+        avatarID = ""
+        avatar = nil
+        keep.update { _ = $0.removeValue(forKey: "avatar_id") }
+        try? FileManager.default.removeItem(at: avatarFile)
+    }
+
     private func herSaid(_ message: [String: Any]) {
         guard let id = message["id"] as? String else { return }
         let text = message["text"] as? String ?? ""
         let voice = (message["opus"] as? String).flatMap(Crypto.unb64)
         let ms = (message["ms"] as? NSNumber)?.intValue ?? 0
         let new = !chat.has(id)
+        let newVoice = voice.map { new || chat.voice(id) != $0 } ?? false
         if new {
             chat.add(Item(id: id, his: false, t: (message["t"] as? NSNumber)?.int64Value ?? Crypto.now(),
                           kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
                      voice: voice)
-        } else if let voice {                                        // her voice for words already here
+        } else if let voice, newVoice {                              // her voice for words already here
             chat.update(id, voice: voice) {
                 $0.kind = .voice
                 $0.ms = ms
             }
         }
-        session?.message(["type": "got", "ids": [id]])
+        send(["type": "got", "ids": [id]])
         typing = ""
         items = chat.items
         if !front, new {
             notify(message["link"] == nil ? text : "给你看这个：\(text)")
-        } else if front, let voice, !inCall, !sleeping, !muted,
+        } else if front, let voice, newVoice, !inCall, !sleeping, !muted,
                   voiceReplies || Date().timeIntervalSince(lastVoiceSent) < 120 {
-            player.play(id, voice, rate: 48000)                      // he spoke to her, or wants her voice: it plays
+            player.play(id, voice, rate: 48000, mix: computerAudio.messageMix)
         }
     }
 
@@ -377,9 +471,9 @@ final class Wife: ObservableObject {
     private func post(_ item: Item, voice: Data? = nil, photo: Data? = nil) {
         chat.add(item, voice: voice, photo: photo)
         items = chat.items
-        if let session, awake == true {
-            session.message(wire(item))
-        } else if session == nil {
+        if connected, awake == true {
+            resend()
+        } else if !connected {
             connect()
         }
     }
@@ -405,9 +499,10 @@ final class Wife: ObservableObject {
 
     /// His items the computer has not confirmed: sent again whenever she is awake on a new session.
     private func resend() {
-        guard let session else { return }
-        for item in chat.items where item.his && item.pending {
-            session.message(wire(item))
+        guard connected else { return }
+        for item in chat.items where item.his && item.pending && !sentItems.contains(item.id) {
+            guard send(wire(item)) else { return }
+            sentItems.insert(item.id)
         }
     }
 
@@ -417,12 +512,14 @@ final class Wife: ObservableObject {
             return
         }
         guard !sleeping, !muted else { return }
-        if let recording = chat.voice(item.id) { player.play(item.id, recording, rate: item.his ? 16000 : 48000) }
+        if let recording = chat.voice(item.id) {
+            player.play(item.id, recording, rate: item.his ? 16000 : 48000, mix: computerAudio.messageMix)
+        }
     }
 
     func toggleSleep() {
         if computerAudio.enabled { computerAudio.sleep(); return }
-        guard let session, awake == true else {
+        guard connected, awake == true else {
             note = "先连上电脑上的她"
             return
         }
@@ -431,7 +528,7 @@ final class Wife: ObservableObject {
             return
         }
         note = ""
-        session.message(["type": "sleep", "on": !sleeping])
+        send(["type": "sleep", "on": !sleeping])
     }
 
     private func startBedtime() {
@@ -472,17 +569,17 @@ final class Wife: ObservableObject {
     // ── a call ──
 
     func call() {
+        guard let session else {
+            note = connected ? "实时通话需要无线连接，蓝牙可以发语音消息" : "还没连上电脑，连上了再打"
+            connect()
+            return
+        }
         guard !computerAudio.enabled else {
             note = "先停电脑音频中转，再打电话"
             return
         }
         guard !sleeping else {
             note = "先停下哄睡，再打电话"
-            return
-        }
-        guard let session else {
-            note = "还没连上电脑，连上了再打"
-            connect()
             return
         }
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
@@ -538,31 +635,35 @@ final class Wife: ObservableObject {
         if on {
             player.stop()
             if sleeping {
-                session?.message(["type": "sleep", "on": false])
+                send(["type": "sleep", "on": false])
                 stopBedtime()
             }
         }
         computerAudio.setEnabled(on)
+        updateBluetooth()
         if on && session == nil { connect() }
     }
 
     // ── his voiceprint, recorded on this phone ──
 
     func enroll(_ recording: Data) {
-        guard let session else {
+        guard connected else {
             enrolling = "还没连上电脑"
             return
         }
         enrolling = "电脑正在记…"
-        session.message(["type": "enroll", "opus": Crypto.b64(recording)])
+        if !send(["type": "enroll", "opus": Crypto.b64(recording)]) {
+            enrolling = "蓝牙正在传消息，稍后再试"
+        }
     }
 
-    func clearVoiceprint() { session?.message(["type": "enroll", "clear": true]) }
+    func clearVoiceprint() { send(["type": "enroll", "clear": true]) }
 
     // ── pairing ──
 
     func pair(_ qr: String) {
         setComputerAudio(false)
+        bluetooth.stop()
         note = "正在和电脑配对…"
         work.async {
             let problem = self.link.pair(qr, phoneName: UIDevice.current.name)
@@ -570,9 +671,11 @@ final class Wife: ObservableObject {
                 self.refresh()
                 self.note = problem ?? ""
                 if problem == nil {
+                    self.clearAvatar()
                     self.session?.hangUp()
                     self.connect()
                 }
+                self.updateBluetooth()
             }
         }
     }

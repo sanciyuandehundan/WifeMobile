@@ -1,6 +1,8 @@
 import asyncio
+import json
 import plistlib
 import socket
+import sys
 from types import SimpleNamespace
 
 import av
@@ -10,13 +12,15 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from mobile import ble, relay_capture, usbmux
 from mobile.crypto import b64, seal, x25519_pair
+from mobile.her import ADDON_ID, Her
 from mobile.relay import Relay, Wireless
 from mobile.relay_wire import (
-    BLE, BLE_HELLO, CONTROL, MEDIA as PC_MEDIA, SCRIPT, SEQ, WIFE,
-    Opus, ReplayWindow, USB, ble_keys, fields, frame, record, read_record, usb_keys,
+    BLE, BLE_HELLO, CONTROL, MAX_MESSAGE, MESSAGE, MESSAGE_PIECE, MEDIA as PC_MEDIA, SCRIPT, SEQ, WIFE,
+    MessageParts, Opus, ReplayWindow, USB, ble_keys, fields, frame, metadata, record, read_record, usb_keys,
 )
 from mobile.session import Session
 from mobile.store import Device
+from tests.test_her import Wife, session
 
 
 @pytest.mark.asyncio
@@ -91,6 +95,27 @@ def test_wifi_opus_is_stereo_10ms_and_uses_separate_authenticated_packet():
     recv.received(datagrams[0], ("127.0.0.1", 1))
     recv.received(datagrams[0], ("127.0.0.1", 1))
     assert got == [media] and not old_audio
+
+
+@pytest.mark.parametrize("bluetooth", [False, True])
+def test_opus_preserves_stereo_frequencies_and_phase(bluetooth):
+    t = np.arange(48000)
+    omega = 2 * np.pi * np.array([440, 880]) / 48000
+    samples = np.sin(t[:, None] * omega) * 12000
+    pcm = samples.astype("<i2").reshape(-1, 480, 2)
+    encoder, decoder = Opus(2, bluetooth=bluetooth), av.CodecContext.create("opus", "r")
+    packets = [encoder.encode(block.tobytes()) for block in pcm]
+    if bluetooth:
+        assert {len(packet) for packet in packets} == {80}
+    output = np.concatenate([frame.to_ndarray() for packet in packets for frame in decoder.decode(av.Packet(packet))], axis=1)
+    section = slice(4800, -4800)
+    analysis = np.exp(-1j * np.outer(omega, t[section]))
+    reference = analysis @ samples[section]
+    spectra = analysis @ output[:, section].T
+    assert abs(spectra[0, 1] / spectra[1, 1]) < 0.03
+    assert abs(spectra[1, 0] / spectra[0, 0]) < 0.03
+    phase = np.angle(spectra.diagonal() / reference.diagonal())
+    assert abs(np.angle(np.exp(1j * (phase[1] - 2 * phase[0])))) < 0.15
 
 
 @pytest.mark.asyncio
@@ -178,7 +203,7 @@ def test_public_wireless_requires_explicit_permission():
 class FakeBLEConnection:
     """In-memory mock of BLEConnection verifying MTU chunking and separate reliable/audio paths."""
 
-    def __init__(self, device: Device, *, max_ctrl_size: int = 23, max_audio_size: int = 180):
+    def __init__(self, device: Device, *, max_ctrl_size: int = 23, max_audio_size: int = 180, messages=False):
         self.device = device
         self.max_ctrl_size = max_ctrl_size
         self.max_audio_size = max_audio_size
@@ -194,7 +219,18 @@ class FakeBLEConnection:
         self.received_ctrl: list[tuple] = []
         self.received_audio: list[tuple] = []
         self.drop_next_audio = False
+        self.messages = messages
+        self.assembled = MessageParts()
+        self.received_messages = []
+        self.arrived = asyncio.Event()
         self.write_gate: asyncio.Event | None = None
+
+    async def until(self, predicate):
+        async def wait():
+            while not predicate():
+                self.arrived.clear()
+                await self.arrived.wait()
+        await asyncio.wait_for(wait(), 3)
 
     def _phone_push(self, payload: bytes) -> None:
         framed = frame(payload)
@@ -212,6 +248,12 @@ class FakeBLEConnection:
             b"\x00\x00\x00\x00" + seq_bytes, plain_record, BLE_HELLO + seq_bytes)
         self._phone_push(seq_bytes + box)
 
+    def phone_message(self, message, stream):
+        data = metadata(message)
+        for index, offset in enumerate(range(0, len(data), MESSAGE_PIECE)):
+            end = offset + MESSAGE_PIECE
+            self.phone_send_record(record(MESSAGE, 0, stream, 2 * index + (end >= len(data)), data[offset:end]))
+
     def _phone_decrypt(self, packet: bytes) -> tuple:
         assert self._phone_keys is not None
         seq_bytes = packet[:8]
@@ -222,7 +264,7 @@ class FakeBLEConnection:
         self._phone_window.accept(seq)
         return fields(plain)
 
-    async def write_ctrl(self, data: bytes) -> None:
+    async def write_ctrl(self, data: bytes, *, between_chunks=None) -> None:
         if self.write_gate is not None:
             await self.write_gate.wait()
         if self.closed:
@@ -236,10 +278,17 @@ class FakeBLEConnection:
                     assert packet.startswith(BLE_HELLO) and len(packet) == 36
                     private, public = x25519_pair()
                     self._phone_keys = ble_keys(private, packet[4:], self.device.key, packet, public)
-                    proof = self.device.dev + seal(self.device.key, {"e": b64(public)}, packet + self.device.dev)
+                    proof = self.device.dev + seal(self.device.key, {"e": b64(public), "messages": self.messages},
+                                                   packet + self.device.dev)
                     self._phone_push(proof)
                 else:
-                    self.received_ctrl.append(self._phone_decrypt(packet))
+                    entry = self._phone_decrypt(packet)
+                    self.received_ctrl.append(entry)
+                    if entry[0] == MESSAGE and (message := self.assembled.feed(*entry[1:])) is not None:
+                        self.received_messages.append(message)
+                    self.arrived.set()
+            if between_chunks is not None and offset + self.max_ctrl_size < len(data):
+                await between_chunks()
 
     async def write_audio(self, data: bytes) -> None:
         if self.write_gate is not None:
@@ -252,6 +301,7 @@ class FakeBLEConnection:
             self.drop_next_audio = False
             return
         self.received_audio.append(self._phone_decrypt(data))
+        self.arrived.set()
 
     async def read_frame(self) -> bytes:
         item = await self._incoming.get()
@@ -363,7 +413,7 @@ async def test_ble_backpressure_drops_stale_audio_and_prioritizes_control():
     wire = await BLE.authenticate(conn, {device.dev: device})
     try:
         conn.write_gate = asyncio.Event()
-        # Flood 30 audio packets while writer is blocked: queue caps at 24, keeps connection alive.
+        # Only the latest 80 ms of audio is useful when writes stall.
         for i in range(30):
             assert wire.send(record(PC_MEDIA, 9, sample=i * 480, payload=b"x" * 60), reliable=False)
         assert wire.send(record(CONTROL, 9, payload=b'{"action":"cancel"}'), reliable=True)
@@ -371,7 +421,142 @@ async def test_ble_backpressure_drops_stale_audio_and_prioritizes_control():
         await asyncio.sleep(0.05)
         assert not conn.closed
         assert len(conn.received_ctrl) == 1
-        assert len(conn.received_audio) == 24
-        assert conn.received_audio[0][3] == 6 * 480
+        assert len(conn.received_audio) == 8
+        assert conn.received_audio[0][3] == 22 * 480
     finally:
         await wire.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ble_messages_are_bounded_and_reassembled_in_both_directions():
+    device = Device(b"device04", "phone", bytes(range(32)), 0)
+    conn = FakeBLEConnection(device, messages=True)
+    wire = await BLE.authenticate(conn, {device.dev: device})
+    small = {"type": "say", "text": "你好"}
+    large = {"type": "photo", "jpeg": "a" * (40 * 1024)}
+    try:
+        assert wire.session
+        assert not wire.message({"type": "photo", "jpeg": "a" * MAX_MESSAGE})
+        assert wire.message(small)
+        assert wire.message(large)
+        await conn.until(lambda: len(conn.received_messages) == 2)
+        assert conn.received_messages == [small, large]
+        assert conn.received_ctrl[0][:4] == (MESSAGE, 0, 1, 1)
+        assert conn.received_ctrl[1][:4] == (MESSAGE, 0, 2, 0)
+
+        for stream, msg in enumerate([small, large], 1):
+            conn.phone_message(msg, stream)
+            done = None
+            while done is None:
+                data = await asyncio.wait_for(wire.receive(), 1)
+                track, *part = fields(data)
+                assert track == MESSAGE
+                done = wire.messages.feed(*part)
+            assert done == msg
+        assert not wire.closed
+    finally:
+        await wire.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio_link(tmp_path, monkeypatch):
+    device = Device(b"device05", "phone", bytes(range(32)), 0)
+    store = SimpleNamespace(devices={device.dev: device}, settings={})
+    her = Her(tmp_path / "binding.json", tmp_path / "chat", [device], store=store, here=lambda: {"type": "here"})
+    conn = FakeBLEConnection(device, max_ctrl_size=180, messages=True)
+    relay = her.relay
+
+    class Addon(Wife):
+        def request(self, method, body=None, **kwargs):
+            if method == "avatar":
+                return {"avatar_id": "image", "jpeg": "+/8="}
+            if method == "input":
+                her.loop.call_soon_threadsafe(her._reply, {"source": ADDON_ID, "text": "欢迎"}, False)
+            if method == "mobile.relay":
+                return {"ready": body["ready"]}
+            return super().request(method, body, **kwargs)
+
+    async def scan(**_):
+        return [device]
+
+    connected = []
+
+    async def connect(found):
+        connected.append(found)
+        return conn
+
+    capture_stream = asyncio.StreamReader()
+
+    async def capture(endpoint):
+        assert endpoint == "test-output"
+        return SimpleNamespace(stdout=capture_stream)
+
+    async def stop(_):
+        pass
+
+    async def no_usb():
+        return []
+
+    monkeypatch.setattr(ble, "available", lambda: True)
+    monkeypatch.setattr(ble, "devices", scan)
+    monkeypatch.setattr(ble, "connect", connect)
+    monkeypatch.setattr(usbmux, "devices", no_usb)
+    monkeypatch.setattr(relay_capture, "stop", stop)
+    relay.open_capture = capture
+    her.client = Addon()
+    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    her.card = {"type": "card", "system": "大" * 8000}
+    pending = {"type": "her", "id": "saved", "t": 1, "text": "留给你的话"}
+    her._keep(pending, list(her.phones.values()))
+    phone = her.phones[device.dev]
+    rows = SimpleNamespace(her=her, run=lambda fn: fn())
+
+    def check_rows(expected):
+        if sys.platform == "win32":
+            from mobile.bridge import Bridge
+            assert Bridge.phones(rows) == expected
+
+    relay.start()
+    try:
+        await conn.until(lambda: {"type": "here"} in conn.received_messages)
+        assert not phone.wireless and phone.connected
+        check_rows([("phone", "蓝牙连着")])
+        assert relay.active is None
+        conn.phone_message({"type": "hello", "app": "open"}, 1)
+        await conn.until(lambda: pending in conn.received_messages)
+        assert conn.received_messages[0] == {"type": "state", "name": "新角色", "avatar_id": "image",
+                                              "awake": True, "away": False, "voiceprint": 0, "sleep": False}
+        assert {"type": "avatar", "id": "image", "jpeg": "-_8"} in conn.received_messages
+        assert her.card in conn.received_messages
+
+        conn.phone_message({"type": "got", "ids": [pending["id"]]}, 2)
+        conn.phone_message({"type": "say", "id": "say", "t": 2, "text": "我到家了"}, 3)
+        await conn.until(lambda: any(m.get("text") == "欢迎回来" for m in conn.received_messages))
+        assert any(m["type"] == "reply" and m["text"] == "欢迎" for m in conn.received_messages)
+        assert {"type": "got", "ids": ["say"]} in conn.received_messages
+        assert pending not in phone.outbox.waiting()
+
+        route = relay.paths[0].route
+        store.settings["relay_endpoint"] = "test-output"
+        conn.phone_send_record(record(CONTROL, route, payload=metadata({"action": "ready", "on": True})))
+        await conn.until(lambda: any(t == CONTROL and json.loads(p)["action"] == "active" for t, _, _, _, p in conn.received_ctrl))
+        check_rows([("phone", "蓝牙连着，蓝牙音频中转中")])
+        capture_stream.feed_data(bytes(relay_capture.BYTES))
+        conn.phone_message({"type": "hello", "app": "open", "avatar_id": "image"}, 4)
+        await conn.until(lambda: bool(conn.received_audio) and conn.received_messages.count(her.card) == 2)
+        assert conn.received_audio[0][0] == PC_MEDIA
+        assert sum(m["type"] == "avatar" for m in conn.received_messages) == 1
+        assert connected == [device]
+
+        wifi = session()
+        her.connected(wifi, device)
+        check_rows([("phone", "无线与蓝牙连着，蓝牙音频中转中")])
+        her._tell_all({"type": "reply", "text": "现在走无线"})
+        assert wifi.sent[-1]["text"] == "现在走无线"
+        wifi.closed = True
+        her.ended(wifi, device)
+        her._tell_all({"type": "reply", "text": "蓝牙还连着"})
+        await conn.until(lambda: {"type": "reply", "text": "蓝牙还连着"} in conn.received_messages)
+    finally:
+        await relay.stop()
+    check_rows([])

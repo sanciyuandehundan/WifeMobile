@@ -3,7 +3,33 @@
 #include <math.h>
 #include <stddef.h>
 
+static void stereo_tones_survive_bursts(void) {
+    float input[7 * 480 * 2], left[480], right[480];
+    const double tau = 6.283185307179586;
+    for (int i = 0; i < 7 * 480; ++i) {
+        input[2 * i] = (float)sin(tau * 440 * i / 48000);
+        input[2 * i + 1] = (float)sin(tau * 880 * i / 48000);
+    }
+    AudioRing *r = ring_create(48000, 2, 20);
+    assert(r);
+    ring_set_target(r, 60);
+    assert(ring_write(r, input, 3 * 480));
+    assert(ring_read(r, left, right, 480, true) == 0);
+    assert(ring_write(r, input + 3 * 480 * 2, 3 * 480));
+    assert(ring_read(r, left, right, 480, true) == 0);
+    assert(ring_write(r, input + 6 * 480 * 2, 480));
+    assert(ring_read(r, left, right, 480, true) == 480);
+    for (int i = 0; i < 480; ++i) {
+        assert(left[i] == input[2 * i] && right[i] == input[2 * i + 1]);
+    }
+    assert(ring_dropped(r) == 0 && ring_underruns(r) == 0);
+    ring_clear(r);
+    assert(ring_read(r, left, right, 480, true) == 0);
+    ring_destroy(r);
+}
+
 int main(void) {
+    stereo_tones_survive_bursts();
     float input[1920], left[480], right[480];
     for (int i = 0; i < 960; ++i) {
         input[2 * i] = 0.5f;

@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 import av
 import numpy as np
 import pytest
+from wife_addon import WifeError
 
 from mobile.her import ADDON_ID, OUT, REACHABLE, Her
 from mobile.store import Device
@@ -72,6 +73,26 @@ def kinds(sent):
 async def settle():
     for _ in range(20):
         await asyncio.sleep(0.01)
+
+
+async def test_health_tracks_role_changes_and_optional_avatar_endpoint(her):
+    link = session()
+    phone = Device(b"device06", "phone", bytes(32), 0)
+    her.connected(link, phone)
+    calls = []
+
+    def no_avatar(method, body, **kwargs):
+        calls.append(method)
+        raise WifeError("not found", status=404)
+
+    her.client.request = no_avatar
+    await her._sync_health({"name": "旧角色"}, her._state())
+    assert calls == []
+    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    assert calls == ["avatar"]
+    assert link.sent[-1]["name"] == "新角色" and link.sent[-1]["awake"]
+    assert "avatar" not in kinds(link.sent)
 
 
 async def test_what_he_types_reaches_her_once_and_her_answer_waits_until_his_phone_has_it(her):

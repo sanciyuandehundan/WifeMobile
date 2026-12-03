@@ -3,6 +3,7 @@ import SwiftUI
 /// Settings, in the same cream and rose cards as the rest of the app; recording his voiceprint opens in place.
 struct SettingsView: View {
     @EnvironmentObject var wife: Wife
+    @ObservedObject private var relay = Wife.shared.computerAudio
     @Environment(\.dismiss) var dismiss
     @State var scanning = false
     @State var clearing = false
@@ -35,7 +36,8 @@ struct SettingsView: View {
                     Card {
                         Heading("电脑")
                         Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
-                        Row(label: "现在", value: wife.connected ? "连着" : "没连上")
+                        Row(label: "现在", value: wife.connectionStatus)
+                        if let activity = relay.activity { Row(label: "电脑音频", value: activity) }
                         Button("重新配对") { scanning = true }
                             .font(.system(size: 15, weight: .semibold)).foregroundStyle(P.accent).padding(.top, 2)
                     }
@@ -113,7 +115,8 @@ struct VoiceprintView: View {
                         Text("录好了。以后手机传来的声音，电脑都会对一下是不是你。").font(.system(size: 17)).foregroundStyle(P.text)
                     }
                 }
-                if !wife.enrolling.isEmpty { Text(wife.enrolling).font(.system(size: 13)).foregroundStyle(P.muted) }
+                Text(wife.connected && !wife.enrolling.isEmpty ? wife.enrolling : wife.connectionStatus)
+                    .font(.system(size: 13)).foregroundStyle(P.muted)
                 Text("电脑上已经有 \(wife.voiceprints) 段手机声纹").font(.system(size: 12)).foregroundStyle(P.muted)
                 Spacer()
             }
@@ -121,7 +124,7 @@ struct VoiceprintView: View {
         }
         .background(P.window.ignoresSafeArea())
         .overlay { if recorder.recording { RecordingBadge(recorder: recorder) } }
-        .onAppear { wife.enrolling = wife.connected ? "" : "要先连上电脑才能录" }
+        .onAppear { wife.enrolling = "" }
     }
 }
 

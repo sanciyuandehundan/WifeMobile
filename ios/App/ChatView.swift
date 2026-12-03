@@ -20,12 +20,12 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var status: String {
-        if relay.enabled { return relay.settling ? "中转 · 哄睡中" : relay.status }
-        if !wife.connected { return wife.connecting ? "正在连她…" : "没连上电脑" }
-        if wife.awake == false { return "她在休息" }
-        if wife.sleeping { return "哄睡中" }
-        if !wife.typing.isEmpty { return "她正在回复" }
-        return "和她连着"
+        if let activity = relay.activity { return activity }
+        guard let via = wife.connectionVia else { return wife.connectionStatus }
+        if wife.sleeping { return via + " · 哄睡中" }
+        if wife.awake == false { return via + " · 她在休息" }
+        if !wife.typing.isEmpty { return via + " · 正在回复" }
+        return via + "连着"
     }
 
     var body: some View {
@@ -55,7 +55,7 @@ struct ChatView: View {
 
     var header: some View {
         HStack(spacing: 12) {
-            Avatar(name: wife.her)
+            Avatar(name: wife.her, image: wife.avatar)
             VStack(alignment: .leading, spacing: 1) {
                 Text(wife.her).font(.system(size: 17, weight: .bold)).foregroundStyle(P.text)
                 Label(status, systemImage: wife.sleeping ? "moon.fill" : "circle.fill")
@@ -206,7 +206,8 @@ private struct ComputerAudioView: View {
                     Card {
                         Toggle("转到 AirPods", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
                             .tint(P.accent).disabled(wife.inCall || !wife.paired)
-                        Text(relay.status).font(.footnote).foregroundStyle(P.muted)
+                        Row(label: "电脑连接", value: wife.connectionStatus)
+                        Text(relay.activity ?? relay.status).font(.footnote).foregroundStyle(P.muted)
                         Text("电脑上选好要转发的播放设备。支持 USB、蓝牙直连和无线，插线优先，拔线后自动切换。")
                             .font(.footnote).foregroundStyle(P.muted)
                     }
@@ -226,7 +227,7 @@ private struct ComputerAudioView: View {
                         slider("她的声音", $relay.wifeVolume)
                         slider("哄睡", $relay.bedVolume)
                         Button(relay.settling ? "停下哄睡" : "开始哄睡") { relay.sleep() }
-                            .disabled(!relay.enabled).tint(P.accent)
+                            .disabled(relay.activity == nil).tint(P.accent)
                     }
                 }
                 .padding(16)

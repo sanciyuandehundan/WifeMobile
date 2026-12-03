@@ -44,9 +44,10 @@ class _Port(asyncio.DatagramProtocol):
 class Link:
     def __init__(self, store: Store, *, port: int = PORT, on_session=lambda session, device: None,
                  on_ended=lambda session, device: None, on_paired=lambda device: None, on_show=lambda: None,
-                 local: bool = False, bootstrap=BOOTSTRAP) -> None:
+                 on_here=lambda message: None, local: bool = False, bootstrap=BOOTSTRAP) -> None:
         self.store, self.port = store, port
         self.on_session, self.on_ended, self.on_paired, self.on_show = on_session, on_ended, on_paired, on_show
+        self.on_here = on_here
         self.local, self.bootstrap = local, bootstrap
         self.sessions: dict[bytes, tuple[Session, Device]] = {}
         self.pairing: Pairing | None = None
@@ -127,8 +128,10 @@ class Link:
             changed = here != self._last_here
             self._last_here = here
             if changed:
+                update = self.here()
                 for session, _device in self.sessions.values():
-                    session.message(self.here())
+                    session.message(update)
+                self.on_here(update)
             if self.dht and (changed or time.time() - self._published > 3600):
                 await self.publish()
             await asyncio.sleep(30)

@@ -33,6 +33,29 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(Set(out), [-0.5])
     }
 
+    func testMessageFragmentsUsePCByteOrderAndJoinLargeJSON() throws {
+        var parts = RelayMessageParts()
+        let hello = Data(#"{"type":"hello"}"#.utf8)
+        let single = RelayMessageParts.part(hello, stream: 1, offset: 0)
+        let header: [UInt8] = [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+        XCTAssertEqual(Array(single.bytes.prefix(25)), header)
+        XCTAssertEqual(try parts.receive(single), hello)
+
+        let json = Data(("{\"type\":\"card\",\"system\":\"" + String(repeating: "你好", count: 4000) + "\"}").utf8)
+        for offset in stride(from: 0, to: json.count, by: RelayMessageParts.piece) {
+            let part = RelayMessageParts.part(json, stream: 2, offset: offset)
+            let bytes = Data([0xff]) + part.bytes
+            let decoded = try XCTUnwrap(RelayRecord(bytes.dropFirst()))
+            let joined = try parts.receive(decoded)
+            if offset + part.payload.count == json.count {
+                XCTAssertEqual(joined, json)
+            } else {
+                XCTAssertNil(joined)
+            }
+        }
+        XCTAssertThrowsError(try parts.receive(single))
+    }
+
     func testBLEKeysAndReplayWindow() throws {
         let (aPriv, aPub) = Crypto.x25519()
         let (bPriv, bPub) = Crypto.x25519()

@@ -1,4 +1,4 @@
-"""Bluetooth Low Energy GATT transport for iPhone computer-audio relay (Windows WinRT via bleak)."""
+"""Bluetooth Low Energy GATT transport for paired iPhones (Windows WinRT via bleak)."""
 from __future__ import annotations
 
 import asyncio
@@ -68,12 +68,12 @@ class BLEConnection:
         self._ctrl_tx = ctrl_tx
         self._loop = asyncio.get_running_loop()
         self._frames = FrameBuffer()
-        self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+        self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
         self._closed = False
         self._disconnected = False
-        max_wwo = getattr(audio_rx, "max_write_without_response_size", None)
-        self.max_audio_size = int(max_wwo) if isinstance(max_wwo, int) and max_wwo >= DEFAULT_CHUNK else DEFAULT_CHUNK
-        self.max_ctrl_size = max(DEFAULT_CHUNK, min(self.max_audio_size, MAX_CTRL_CHUNK))
+    @property
+    def max_audio_size(self) -> int:
+        return max(DEFAULT_CHUNK, self._audio_rx.max_write_without_response_size)
 
     @property
     def closed(self) -> bool:
@@ -116,13 +116,15 @@ class BLEConnection:
         except asyncio.QueueFull:
             pass
 
-    async def write_ctrl(self, data: bytes) -> None:
+    async def write_ctrl(self, data: bytes, *, between_chunks=None) -> None:
         if self.closed:
             raise OSError("蓝牙已断开")
-        step = self.max_ctrl_size
+        step = min(self.max_audio_size, MAX_CTRL_CHUNK)
         try:
             for offset in range(0, len(data), step):
                 await self._client.write_gatt_char(self._ctrl_rx, data[offset:offset + step], response=True)
+                if between_chunks is not None and offset + step < len(data):
+                    await between_chunks()
         except (OSError, BleakError) as exc:
             self._signal_close()
             raise OSError(str(exc) or "蓝牙写入失败") from exc

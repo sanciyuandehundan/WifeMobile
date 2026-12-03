@@ -3,7 +3,7 @@ import Foundation
 
 public struct RelayRecord {
     public enum Track: UInt8 {
-        case control, media, wife, bed, script, wifeStereo
+        case control, media, wife, bed, script, wifeStereo, message
     }
 
     public static let limit = 16384
@@ -50,6 +50,41 @@ public struct RelayRecord {
     public static func bleKeys(_ key: Curve25519.KeyAgreement.PrivateKey, peer: Data, link: Data,
                                hello: Data, phone: Data) throws -> Data {
         Crypto.hk(try Crypto.agree(key, peer) + link, Data("relay/ble/1".utf8) + hello + phone, 64)
+    }
+}
+
+public struct RelayMessageParts {
+    public static let limit = 4 * 1024 * 1024
+    public static let piece = 512
+    private var stream: UInt64 = 0
+    private var index: UInt64 = 0
+    private var data = Data()
+    public enum Invalid: Error { case fragment }
+
+    public init() {}
+
+    public static func part(_ data: Data, stream: UInt64, offset: Int) -> RelayRecord {
+        let payload = Data(data.dropFirst(offset).prefix(piece))
+        let last: UInt64 = offset + payload.count == data.count ? 1 : 0
+        return RelayRecord(.message, route: 0, stream: stream, sample: UInt64(offset / piece) * 2 + last, payload: payload)
+    }
+
+    public mutating func receive(_ record: RelayRecord) throws -> Data? {
+        guard record.track == .message, record.route == 0, record.stream > 0,
+              record.sample >> 1 == index, (index == 0 ? record.stream > stream : record.stream == stream),
+              (1...Self.piece).contains(record.payload.count), data.count + record.payload.count <= Self.limit else {
+            throw Invalid.fragment
+        }
+        stream = record.stream
+        data.append(record.payload)
+        if record.sample & 1 == 0 {
+            index += 1
+            return nil
+        }
+        let complete = data
+        data = Data()
+        index = 0
+        return complete
     }
 }
 

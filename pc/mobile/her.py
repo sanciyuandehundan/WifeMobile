@@ -4,6 +4,7 @@ what she says goes to his phone when it should (protocol.md 送到), and during 
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,8 +14,9 @@ import websockets
 from wife_addon import Client, WifeError
 
 from .chat import Outbox, item_id, now_ms
-from .crypto import unb64
+from .crypto import b64, unb64
 from .relay import Relay
+from .relay_wire import BLE
 from .session import Session
 from .store import Device
 from .voice import TAIL, MicIn, VoiceOut, encode_her, her_recording, his_recording, wav
@@ -36,17 +38,29 @@ class Phone:
     device: Device
     outbox: Outbox
     session: Session | None = None
+    bluetooth: BLE | None = None
     app: str = "standby"                      # hello: open (in front), standby (Android's service), fetch (iOS)
     talked: list = field(default_factory=list)          # his items waiting for her, one at a time
     sleep: bool = False
+    ble_waiting: str | None = None
+
+    @property
+    def wireless(self) -> bool:
+        return self.session is not None and not self.session.closed
+
+    @property
+    def ble_connected(self) -> bool:
+        return self.bluetooth is not None and not self.bluetooth.closed
 
     @property
     def connected(self) -> bool:
-        return self.session is not None and not self.session.closed
+        return self.wireless or self.ble_connected
 
-    def send(self, message: dict) -> None:
-        if self.connected:
+    def send(self, message: dict) -> bool:
+        if self.wireless:
             self.session.message(message)
+            return True
+        return self.ble_connected and self.bluetooth.message(message)
 
 
 @dataclass
@@ -70,13 +84,17 @@ class Bed:
 
 
 class Her:
-    def __init__(self, binding: Path, folder: Path, devices=(), *, store=None) -> None:
+    def __init__(self, binding: Path, folder: Path, devices=(), *, store=None, here=None, changed=lambda: None) -> None:
         """``devices``: the paired phones, each with its outbox from the start, so what she says while one is not
         connected waits for it (代码检查-1117: after a restart it was dropped until that phone had dialled once)."""
         self.binding, self.folder = binding, folder
         self.loop = asyncio.get_running_loop()
         self.client: Client | None = None
         self.name, self.awake, self.away, self.voiceprints = "", None, False, 0
+        self.avatar_id = ""
+        self.avatar: dict | None = None
+        self._avatar_unavailable = False
+        self.here, self.changed = here, changed
         self.card: dict | None = None
         self.phones: dict[bytes, Phone] = {}
         self.call: Call | None = None
@@ -88,7 +106,8 @@ class Her:
         self._tasks: list[asyncio.Task] = []
         self._subscription_lock = asyncio.Lock()
         self.relay = None if store is None else Relay(lambda: store.devices, store.settings,
-                                                       self._relay_request, self._relay_result)
+                                                       self._relay_request, self._relay_result,
+                                                       on_bluetooth=self._bluetooth, on_message=self._ble_message)
         for device in devices:
             self._phone(device)
 
@@ -112,7 +131,7 @@ class Her:
     # ── phones (from the Link) ──
     def connected(self, session: Session, device: Device) -> None:
         phone = self._phone(device)
-        phone.session, phone.app = session, "standby"
+        phone.session = session
         session.on_message = lambda message: self._message(phone, message)
         session.on_audio = lambda seq, frame: self._audio(phone, seq, frame)
         if self.relay is not None:
@@ -120,6 +139,32 @@ class Her:
         session.message(self._state())
         if self.card:
             session.message(self.card)
+
+    def _bluetooth(self, wire: BLE, on: bool) -> None:
+        if on:
+            phone = self._phone(wire.device)
+            phone.bluetooth = wire
+            phone.ble_waiting = None
+            if not phone.wireless:
+                wire.message(self._state())
+                if self.here is not None:
+                    wire.message(self.here())
+        else:
+            phone = self.phones.get(wire.device.dev)
+            if phone is not None and phone.bluetooth is wire:
+                phone.bluetooth = None
+                self._listen()
+        self.changed()
+
+    def _ble_message(self, wire: BLE, message: dict) -> None:
+        phone = self.phones.get(wire.device.dev)
+        if phone is not None and phone.bluetooth is wire:
+            self._message(phone, message, bluetooth=True)
+
+    def here_changed(self, message: dict) -> None:
+        for phone in self.phones.values():
+            if phone.ble_connected and not phone.wireless:
+                phone.send(message)
 
     def ended(self, session: Session, device: Device) -> None:
         if self.relay is not None:
@@ -145,15 +190,19 @@ class Her:
 
     def _state(self) -> dict:
         return {"type": "state", "name": self.name, "awake": bool(self.awake), "away": self.away,
-                "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
+                "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
 
     def _tell_all(self, message: dict) -> None:
         for phone in self.phones.values():
             phone.send(message)
 
     # ── what the phone says ──
-    def _message(self, phone: Phone, message: dict) -> None:
+    def _message(self, phone: Phone, message: dict, *, bluetooth=False) -> None:
         kind = message.get("type")
+        if bluetooth and kind in ("relay", "relay-record", "pace", "call"):
+            if kind == "call" and message.get("on"):
+                phone.send({"type": "call", "note": "实时通话需要无线连接，蓝牙可以发语音消息"})
+            return
         if self.relay is not None and kind == "relay":
             self.relay.listen(phone, message.get("on") is True)
         elif self.relay is not None and kind == "relay-record" and isinstance(message.get("data"), str):
@@ -163,16 +212,28 @@ class Her:
                 return
             self.relay.wireless(phone, data)
         elif kind == "hello":
+            if bluetooth and phone.wireless:
+                return
             phone.app = str(message.get("app") or "open")
             phone.sleep = bool(message.get("sleep"))
-            for item in phone.outbox.waiting():
-                phone.send(item)
+            phone.send(self._state())
+            if self.avatar and message.get("avatar_id") != self.avatar_id:
+                phone.send(self.avatar)
+            if bluetooth and self.card:
+                phone.send(self.card)
+            self._send_waiting(phone)
             self._listen()
         elif kind == "pace" and phone.session is not None:
             phone.session.ping_every = float(message.get("ping") or 5)
         elif kind == "got":
-            phone.outbox.got(message.get("ids") or [])
-        elif kind in ("say", "voice", "photo") and message.get("id"):
+            ids = message.get("ids") or []
+            phone.outbox.got(ids)
+            if phone.ble_waiting in ids:
+                phone.ble_waiting = None
+                if phone.ble_connected and not phone.wireless:
+                    self._send_waiting(phone)
+        elif (kind in ("say", "voice", "photo") and message.get("id")
+              and not any(item["id"] == message["id"] for item in phone.talked)):
             phone.talked.append(message)
             if len(phone.talked) == 1:
                 asyncio.create_task(self._talk(phone))
@@ -272,6 +333,11 @@ class Her:
             if request.get('on'):
                 phone.send({"type": "sleep", "on": False, "note": "另一台手机正在听她"})
             return {}
+        relayed = self.relay is not None and self.relay.active is not None and self.relay.active.wire.device is phone.device
+        if not phone.wireless and not relayed:
+            if request.get("on"):
+                phone.send({"type": "sleep", "on": False, "note": "仅用蓝牙时，请先开启电脑音频中转再哄睡"})
+            return {}
         session = phone.session
         try:
             state = await asyncio.to_thread(client.request, "mobile.sleep", {"session": phone.device.dev.hex(), **request})
@@ -282,7 +348,7 @@ class Her:
                             "note": "哄睡没能切换，再试一次"})
             return {}
         relayed = self.relay is not None and self.relay.active is not None and self.relay.active.wire.device is phone.device
-        if state["active"] and phone.connected and phone.session is session and not relayed:
+        if state["active"] and phone.wireless and phone.session is session and not relayed:
             self._bed_for(phone)
         elif not state["enabled"] and request.get("on"):
             phone.send({"type": "sleep", "on": False, "note": "电脑上的声音关着"})
@@ -331,6 +397,18 @@ class Her:
         for phone in phones:
             phone.outbox.put(item)
             phone.send(item)
+
+    @staticmethod
+    def _send_waiting(phone: Phone) -> None:
+        if phone.wireless:
+            for item in phone.outbox.waiting():
+                phone.send(item)
+        elif phone.ble_waiting is None:
+            # A phone can have hundreds of voice messages waiting; don't queue all their audio on GATT.
+            for item in phone.outbox.waiting():
+                if phone.send(item):
+                    phone.ble_waiting = item["id"]
+                    break
 
     async def _enroll(self, phone: Phone, message: dict) -> None:
         try:
@@ -387,15 +465,12 @@ class Her:
         next request reconnects and subscribes again."""
         while True:
             try:
-                supported = self.sleep_supported
+                before = self._state()
                 if self.client is None:
-                    await asyncio.to_thread(self._subscribe)
+                    health = await asyncio.to_thread(self._subscribe)
                 else:
                     health = await asyncio.to_thread(self.client.health)
-                    self.sleep_supported = bool(health.get("mobile_sleep"))
-                if self.awake is not True or supported != self.sleep_supported:
-                    self.awake = True
-                    self._tell_all(self._state())
+                await self._sync_health(health, before)
             except Exception as exc:
                 if self.awake is not False:
                     self._drop_bed(stop_source=False)
@@ -404,7 +479,31 @@ class Her:
                     self._tell_all(self._state())
             await asyncio.sleep(10)
 
-    def _subscribe(self) -> None:
+    async def _sync_health(self, health: dict, before: dict) -> None:
+        self.name = health.get("name") or ""
+        self.sleep_supported = bool(health.get("mobile_sleep"))
+        self.awake = True
+        avatar_id = health.get("avatar_id") or ""
+        if avatar_id != self.avatar_id:
+            self.avatar_id, self.avatar, self._avatar_unavailable = avatar_id, None, False
+        if self._state() != before:
+            self._tell_all(self._state())
+        if not avatar_id or self.avatar or self._avatar_unavailable:
+            return
+        try:
+            image = await asyncio.to_thread(self.client.request, "avatar", {}, timeout=5)
+            if image.get("avatar_id") == avatar_id and image.get("jpeg"):
+                self.avatar = {"type": "avatar", "id": avatar_id, "jpeg": b64(base64.b64decode(image["jpeg"], validate=True))}
+                self._tell_all(self.avatar)
+        except WifeError as exc:
+            if exc.status == 404:
+                self._avatar_unavailable = True
+            else:
+                logger.debug("头像暂时取不到：%s", exc)
+        except (OSError, TimeoutError, ValueError) as exc:
+            logger.debug("头像暂时取不到：%s", exc)
+
+    def _subscribe(self) -> dict:
         client = Client.from_binding(ADDON_ID, self.binding, timeout=10)
         later = self.loop.call_soon_threadsafe
         client.on("audio.start", lambda b: later(self._audio_start, b))
@@ -420,7 +519,6 @@ class Her:
         client.on("share", lambda b: later(self._share, b))
         client.on("message", lambda b: later(self._written, b))
         health = client.health()
-        self.name = health.get("name", "")
         self.sleep_supported = bool(health.get("mobile_sleep"))
         try:
             self.voiceprints = client.request("voiceprint", {"action": "count"})["count"]
@@ -428,6 +526,7 @@ class Her:
             self.voiceprints = 0
         client.subscribe(**self._subscription())
         self.client = client
+        return health
 
     def _subscription(self) -> dict:
         """Her voice comes here during a call (to the phone, live) and while he is away (recorded for his phone,
@@ -504,7 +603,7 @@ class Her:
             return
         if body.get("kind") == "sleep":
             phone = next((p for p in self.phones.values() if p.device.dev.hex() == body.get("session")
-                          and p.connected and p.sleep), None)
+                          and p.wireless and p.sleep), None)
             if phone is not None and (self.bed is None or self.bed.phone is phone) and +                    (self.call is None or self.call.phone is phone):
                 bed = self._bed_for(phone)
                 bed.stream = sid

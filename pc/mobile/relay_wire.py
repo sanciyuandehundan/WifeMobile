@@ -14,11 +14,13 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 
 from .crypto import hk, open_sealed, unb64, x25519_pair
 
-CONTROL, MEDIA, WIFE, BED, SCRIPT, WIFE_STEREO = range(6)
+CONTROL, MEDIA, WIFE, BED, SCRIPT, WIFE_STEREO, MESSAGE = range(7)
 HEADER = struct.Struct("!BQQQ")  # track, route generation, stream ID, first 48 kHz output sample
 LENGTH = struct.Struct("!I")
 SEQ = struct.Struct("!Q")
 MAX_RECORD = 16384
+MAX_MESSAGE = 4 * 1024 * 1024
+MESSAGE_PIECE = 512  # Leave room for audio between reliable writes even at a small GATT MTU.
 USB_HELLO = b"WMR1"
 BLE_HELLO = b"WMB1"
 
@@ -33,6 +35,30 @@ def fields(data):
 
 def metadata(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+class MessageParts:
+    def __init__(self):
+        self.stream = self.index = 0
+        self.data = bytearray()
+
+    def feed(self, route, stream, sample, payload):
+        index, last = sample >> 1, sample & 1
+        if (route != 0 or not stream or not 0 < len(payload) <= MESSAGE_PIECE
+                or index != self.index or (stream != self.stream if index else stream <= self.stream)
+                or len(self.data) + len(payload) > MAX_MESSAGE):
+            raise ValueError("invalid BLE message fragment")
+        self.stream = stream
+        self.data.extend(payload)
+        if not last:
+            self.index += 1
+            return None
+        message = json.loads(self.data)
+        self.data.clear()
+        self.index = 0
+        if not isinstance(message, dict):
+            raise ValueError("invalid BLE message")
+        return message
 
 
 async def read_record(reader):
@@ -81,15 +107,19 @@ class ReplayWindow:
 
 
 class BLE:
-    """Paired BLE GATT relay link: reliable framed writes for control/scripts, WriteWithoutResponse for Opus."""
+    """One paired GATT link for reliable session messages and realtime audio."""
 
     def __init__(self, conn, keys, device):
         self.conn, self.device = conn, device
         self.out, self.inc = ChaCha20Poly1305(keys[:32]), ChaCha20Poly1305(keys[32:])
         self.sent = 0
         self.window = ReplayWindow()
+        self.messages = MessageParts()
+        self.session = False
         self._ctrl: deque[bytes] = deque()
         self._audio: deque[bytes] = deque()
+        self._messages: deque[bytes] = deque()
+        self._message_bytes = self._message_offset = self._message_id = 0
         self._wake = asyncio.Event()
         self._closed = False
         self._writer = asyncio.create_task(self._drain())
@@ -105,7 +135,39 @@ class BLE:
             raise ValueError("unpaired phone")
         sealed = open_sealed(device.key, answer[8:], hello + device.dev)
         peer = unb64(sealed["e"])
-        return cls(conn, ble_keys(private, peer, device.key, hello, peer), device)
+        wire = cls(conn, ble_keys(private, peer, device.key, hello, peer), device)
+        wire.session = sealed.get("messages") is True
+        return wire
+
+    @property
+    def closed(self):
+        return self._closed or self.conn.closed
+
+    def message(self, message):
+        if self.closed:
+            return False
+        data = metadata(message)
+        if len(data) > MAX_MESSAGE or self._message_bytes + len(data) > 2 * MAX_MESSAGE:
+            return False
+        self._messages.append(data)
+        self._message_bytes += len(data)
+        self._wake.set()
+        return True
+
+    def _next_message(self):
+        data, offset = self._messages[0], self._message_offset
+        if offset == 0:
+            self._message_id += 1
+        end = offset + MESSAGE_PIECE
+        last = end >= len(data)
+        part = record(MESSAGE, 0, self._message_id, (offset // MESSAGE_PIECE) * 2 + last, data[offset:end])
+        if last:
+            self._messages.popleft()
+            self._message_bytes -= len(data)
+            self._message_offset = 0
+        else:
+            self._message_offset = end
+        return part
 
     def _seal(self, data: bytes) -> bytes:
         self.sent += 1
@@ -114,35 +176,44 @@ class BLE:
         return seq + self.out.encrypt(nonce, data, BLE_HELLO + seq)
 
     def send(self, data, *, reliable=False):
-        if self._closed or self.conn.closed or len(data) + 24 > MAX_RECORD:
+        if self.closed or len(data) + 24 > MAX_RECORD:
             return False
-        packet = self._seal(data)
         if reliable:
             if len(self._ctrl) >= 64:
-                self.close()
                 return False
-            self._ctrl.append(packet)
+            self._ctrl.append(data)
         else:
-            if len(self._audio) >= 24:
+            if len(self._audio) >= 8:
                 self._audio.popleft()
-            self._audio.append(packet)
+            self._audio.append(data)
         self._wake.set()
         return True
+
+    async def _audio_between_chunks(self):
+        if self._audio and len(self._audio[0]) + 24 <= self.conn.max_audio_size:
+            await self.conn.write_audio(self._seal(self._audio.popleft()))
 
     async def _drain(self):
         try:
             while not self._closed:
-                while self._ctrl:
-                    await self.conn.write_ctrl(frame(self._ctrl.popleft()))
-                if self._audio:
-                    packet = self._audio.popleft()
+                if self._ctrl:
+                    await self.conn.write_ctrl(frame(self._seal(self._ctrl.popleft())))
+                    continue
+                for _ in range(3):
+                    if not self._audio or self._ctrl:
+                        break
+                    packet = self._seal(self._audio.popleft())
                     if len(packet) <= self.conn.max_audio_size:
                         await self.conn.write_audio(packet)
                     else:
                         await self.conn.write_ctrl(frame(packet))
+                if self._ctrl:
                     continue
-                self._wake.clear()
-                if not self._ctrl and not self._audio:
+                if self._messages:
+                    await self.conn.write_ctrl(frame(self._seal(self._next_message())),
+                                               between_chunks=self._audio_between_chunks)
+                elif not self._audio:
+                    self._wake.clear()
                     await self._wake.wait()
         except (OSError, EOFError, asyncio.CancelledError):
             self.close()
@@ -166,6 +237,7 @@ class BLE:
         self._closed = True
         self._ctrl.clear()
         self._audio.clear()
+        self._messages.clear()
         self._wake.set()
         if not self._writer.done():
             self._writer.cancel()
@@ -218,15 +290,18 @@ class USB:
 
 
 class Opus:
-    def __init__(self, channels):
+    def __init__(self, channels, *, bluetooth=False):
         self.layout = "mono" if channels == 1 else "stereo"
         self.encoder = av.CodecContext.create("libopus", "w")
         self.encoder.sample_rate, self.encoder.layout, self.encoder.format = 48000, self.layout, "s16"
         self.encoder.bit_rate = 64000 if channels == 2 else 32000
         self.encoder.options = {"frame_duration": "10", "application": "lowdelay"}
+        if bluetooth:
+            self.encoder.options = {**self.encoder.options, "vbr": "off"}
         self.encoder.open()
 
     def encode(self, pcm):
+        # Packed s16 uses one plane; stereo samples inside it are interleaved L/R.
         audio = av.AudioFrame.from_ndarray(np.frombuffer(pcm, dtype="<i2").reshape(1, -1),
                                            format="s16", layout=self.layout)
         audio.sample_rate = 48000

@@ -15,7 +15,7 @@ from cryptography.exceptions import InvalidTag
 from wife_addon import WifeError
 
 from . import ble, relay_capture, usbmux
-from .relay_wire import BED, CONTROL, MEDIA, SCRIPT, WIFE, WIFE_STEREO, BLE, Opus, USB, fields, metadata, record
+from .relay_wire import BED, CONTROL, HEADER, MEDIA, MESSAGE, SCRIPT, WIFE, WIFE_STEREO, BLE, Opus, USB, fields, metadata, record
 
 logger = logging.getLogger("mobile.relay")
 PRIORITIES = {"usb": 2, "bluetooth": 1, "wireless": 0}
@@ -49,6 +49,8 @@ class Path:
     route: int
     ready: float = -100.
     fault: bool = False
+    chat: bool = False
+    media: int = 0
 
     @property
     def usb(self) -> bool:
@@ -81,7 +83,7 @@ class PCM:
     def __init__(self, path, sid, rate, channels, track):
         self.path, self.sid, self.rate, self.channels, self.track = path, sid, rate, channels, track
         self.converter = (soxr.ResampleStream(rate, 48000, channels, dtype="int16") if rate != 48000 else None)
-        self.opus = None if path.raw_pcm else Opus(channels)
+        self.opus = None if path.raw_pcm else Opus(channels, bluetooth=path.bluetooth)
         self.pending = bytearray()
         self.sample = 0
         self.total = 0
@@ -105,9 +107,11 @@ class PCM:
 
 
 class Relay:
-    def __init__(self, devices, settings, request, result, *, open_capture=relay_capture.capture):
+    def __init__(self, devices, settings, request, result, *, open_capture=relay_capture.capture,
+                 on_bluetooth=lambda wire, on: None, on_message=lambda wire, message: None):
         self.devices, self.settings, self.request, self.result = devices, settings, request, result
         self.open_capture = open_capture
+        self.on_bluetooth, self.on_message = on_bluetooth, on_message
         self.paths = []
         self.active = None
         self.streams = {}
@@ -137,6 +141,8 @@ class Relay:
     def _remove(self, path):
         if path in self.paths:
             self.paths.remove(path)
+            if path.chat:
+                self.on_bluetooth(path.wire, False)
             self.changed.set()
 
     async def _usb(self):
@@ -167,20 +173,22 @@ class Relay:
 
     async def _bluetooth(self):
         while True:
-            if (self.settings.get("relay_endpoint") and self.settings.get("relay_bluetooth", True)
-                    and self.devices() and ble.available() and not any(p.usb for p in self.paths)):
+            if self.settings.get("relay_bluetooth", True) and self.devices() and ble.available():
                 found = await ble.devices(timeout=2.0)
                 for device in found:
-                    if not self.settings.get("relay_bluetooth", True) or any(p.usb for p in self.paths):
+                    if not self.settings.get("relay_bluetooth", True):
                         break
                     conn = wire = path = None
                     try:
                         conn = await asyncio.wait_for(ble.connect(device), 6)
                         wire = await asyncio.wait_for(BLE.authenticate(conn, self.devices()), 4)
                         path = self._new_path(wire, "bluetooth")
-                        path.control("offer")
+                        path.chat = wire.session
+                        path.control("offer", messages=wire.session)
+                        if wire.session:
+                            self.on_bluetooth(wire, True)
                         while path in self.paths and self.settings.get("relay_bluetooth", True):
-                            data = await asyncio.wait_for(wire.receive(), 3)
+                            data = await asyncio.wait_for(wire.receive(), 8 if wire.session else 3)
                             self._receive(path, data)
                     except (OSError, EOFError, asyncio.TimeoutError, ValueError, InvalidTag, KeyError):
                         pass
@@ -199,6 +207,8 @@ class Relay:
             self._receive(path, data)
 
     def listen(self, phone, on):
+        if not phone.wireless:
+            return
         path = next((p for p in self.paths if p.kind == "wireless" and p.wire.session is phone.session), None)
         if not on:
             if path is not None:
@@ -227,10 +237,15 @@ class Relay:
                     path.wire.close()
 
     def _receive(self, path, data):
-        if not 25 <= len(data) <= 1169:
+        if len(data) < HEADER.size:
             return
         track, route, sid, sample, payload = fields(data)
-        if track != CONTROL or route != path.route:
+        if track == MESSAGE and path.chat:
+            message = path.wire.messages.feed(route, sid, sample, payload)
+            if message is not None:
+                self.on_message(path.wire, message)
+            return
+        if track != CONTROL or route != path.route or len(data) > 1169:
             return
         try:
             message = json.loads(payload)
@@ -242,10 +257,14 @@ class Relay:
         if action == "ready":
             was = path.ready
             path.ready = asyncio.get_running_loop().time() if message.get("on") is True else -100.
+            if path.ready < 0:
+                path.fault = False
             if (path is not self.active and path.ready > was + 2) or (path is self.active and path.ready < 0):
                 self.changed.set()
         elif action == "bye":
             self._remove(path)
+        elif action == "ping" and path.chat:
+            return
         elif path is self.active:
             if action == "sleep":
                 asyncio.create_task(self._sleep(path, message.get("on") is True))
@@ -279,14 +298,22 @@ class Relay:
         while True:
             self.changed.clear()
             now = asyncio.get_running_loop().time()
+            selected = self.settings.get("relay_endpoint")
+            endpoint_changed = endpoint != selected
+            endpoint = selected
+            if endpoint_changed:
+                for path in self.paths:
+                    path.fault = False
+            for path in self.paths:
+                if path.chat:
+                    path.control("pulse")
             wanted = self._choose(now)
-            if wanted is not self.active or wanted and endpoint != self.settings.get("relay_endpoint"):
-                endpoint = self.settings.get("relay_endpoint")
+            if wanted is not self.active or wanted and endpoint_changed:
                 await self._switch(wanted)
             elif self.active is not None:
                 try:
                     await self._lease(self.active, True)
-                    self.active.send(CONTROL, payload=metadata({"action": "active"}))
+                    self.active.send(CONTROL, self.active.media, payload=metadata({"action": "active"}))
                 except (OSError, TimeoutError, WifeError) as exc:
                     await self._failed(self.active, exc)
             try:
@@ -326,7 +353,8 @@ class Relay:
         try:
             await self._lease(wanted, True)
             self.capture = await self.open_capture(self.settings["relay_endpoint"])
-            if not wanted.control("active"):
+            wanted.media += 1
+            if not wanted.control("active", wanted.media):
                 raise OSError("手机已经断开")
             self.capture_task = asyncio.create_task(self._media(wanted, self.capture))
         except (OSError, TimeoutError, asyncio.TimeoutError, WifeError, ValueError) as exc:
@@ -338,15 +366,15 @@ class Relay:
         logger.warning("电脑音频中转停止：%s", note)
         path.control("error", note=note)
         await self._switch(None)
-        if path.dedicated:
+        if path.usb:
             path.wire.close()
 
     async def _media(self, path, process):
         try:
-            opus = None if path.raw_pcm else Opus(2)
+            opus = None if path.raw_pcm else Opus(2, bluetooth=path.bluetooth)
             for sample in itertools.count(0, relay_capture.FRAME):
                 pcm = await process.stdout.readexactly(relay_capture.BYTES)
-                if not path.send(MEDIA, sample=sample, payload=opus.encode(pcm) if opus else pcm):
+                if not path.send(MEDIA, path.media, sample=sample, payload=opus.encode(pcm) if opus else pcm):
                     break
         except (OSError, EOFError, ValueError) as exc:
             path.control("error", note=str(exc) or "播放设备已断开")

@@ -1,5 +1,6 @@
 import BackgroundTasks
 import SwiftUI
+import UIKit
 import VisionKit
 
 @main
@@ -46,14 +47,20 @@ enum P {
     }
 }
 
-/// Her initial in a rose circle.
 struct Avatar: View {
     let name: String
+    var image: UIImage? = nil
     var size: CGFloat = 44
 
     var body: some View {
-        Text(String(name.prefix(1))).font(.system(size: size * 0.42, weight: .bold)).foregroundStyle(P.accent)
-            .frame(width: size, height: size).background(P.soft).clipShape(Circle())
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Text(String(name.prefix(1))).font(.system(size: size * 0.42, weight: .bold)).foregroundStyle(P.accent)
+            }
+        }
+        .frame(width: size, height: size).background(P.soft).clipShape(Circle())
     }
 }
 
@@ -65,7 +72,7 @@ struct PairingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                Avatar(name: wife.her, size: 56)
+                Avatar(name: wife.her, image: wife.avatar, size: 56)
                 Text(wife.her).font(.system(size: 22, weight: .bold)).foregroundStyle(P.text)
             }
             VStack(alignment: .leading, spacing: 8) {
