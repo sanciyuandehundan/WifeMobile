@@ -168,6 +168,7 @@ final class Wife: ObservableObject {
 
     private func updateBluetooth() {
         if paired && (front || stayConnected || computerAudio.enabled) {
+            _ = computerAudio
             bluetooth.start()
         } else {
             bluetooth.stop()

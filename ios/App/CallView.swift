@@ -12,7 +12,7 @@ struct CallView: View {
     var body: some View {
         VStack(spacing: 14) {
             Spacer().frame(height: 36)
-            Avatar(name: wife.her, size: 112)
+            Avatar(name: wife.her, image: wife.avatar, size: 112)
             Text(wife.her).font(.system(size: 26, weight: .bold)).foregroundStyle(P.text)
             TimelineView(.periodic(from: since, by: 1)) { context in
                 Text(status(context.date)).font(.system(size: 14)).foregroundStyle(P.muted)

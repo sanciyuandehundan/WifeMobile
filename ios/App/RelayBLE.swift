@@ -115,7 +115,7 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
 
     private func flushOutbound() {
         guard let manager, manager.state == .poweredOn, let central, let ctrlTX else { return }
-        let maxLen = central.maximumUpdateValueLength
+        let maxLen = max(20, central.maximumUpdateValueLength)
         while true {
             if outboundBuffer.isEmpty {
                 let next: RelayRecord
