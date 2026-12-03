@@ -31,7 +31,10 @@ final class Wife: ObservableObject {
             voice?.muted = muted
             bedtime?.muted = muted
             computerAudio.muted = muted
-            if muted { player.stop() }
+            if muted {
+                autoVoiceQueue.removeAll()
+                player.stop()
+            }
         }
     }
     @Published var items: [Item] = []
@@ -39,9 +42,17 @@ final class Wife: ObservableObject {
     @Published var inCall = false
     @Published var near = true
     @Published var speaker = true { didSet { voice?.speaker = speaker } }
-    /// She answers what he types (and photos) with her voice too, played as it comes.
     @Published var voiceReplies = UserDefaults.standard.bool(forKey: "voiceReplies") {
-        didSet { UserDefaults.standard.set(voiceReplies, forKey: "voiceReplies") }
+        didSet {
+            UserDefaults.standard.set(voiceReplies, forKey: "voiceReplies")
+            send(["type": "prefs", "voice_replies": voiceReplies])
+        }
+    }
+    @Published var autoPlayVoice = UserDefaults.standard.object(forKey: "autoPlayVoice") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoPlayVoice, forKey: "autoPlayVoice")
+            if !autoPlayVoice { autoVoiceQueue.removeAll() }
+        }
     }
     /// Connected in the background too, her words popping up at once (Stay: silence keeps iOS from stopping Wife).
     @Published var stayConnected = UserDefaults.standard.object(forKey: "stayConnected") as? Bool ?? true {
@@ -60,6 +71,7 @@ final class Wife: ObservableObject {
     lazy var computerAudio: ComputerAudio = {
         let relay = ComputerAudio(vault: keep, ble: bluetooth)
         relay.stopMessage = { [weak self] in self?.player.stop() }
+        relay.voiceEnded = { [weak self] in self?.playNextVoice() }
         return relay
     }()
     private lazy var bluetooth: RelayBLE = {
@@ -88,7 +100,7 @@ final class Wife: ObservableObject {
     private var retry: DispatchWorkItem?
     private var fetching: BGAppRefreshTask?
     private var fetchQuiet: DispatchWorkItem?
-    private var lastVoiceSent = Date.distantPast
+    private var autoVoiceQueue: [(id: String, relay: UInt64?)] = []
     private var sentItems = Set<String>()
     private var avatarID = ""
     private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -96,6 +108,7 @@ final class Wife: ObservableObject {
 
     init() {
         items = chat.items
+        player.finished = { [weak self] in self?.playNextVoice() }
         phoneAudio.beforeRecording = { [weak self] in
             guard let self else { return (.record, {}) }
             self.player.stop()
@@ -152,6 +165,7 @@ final class Wife: ObservableObject {
 
     func background() {
         front = false
+        autoVoiceQueue.removeAll()
         scheduleFetch()
         updateBluetooth()
         guard !inCall else { return }
@@ -223,7 +237,7 @@ final class Wife: ObservableObject {
     // ── the session ──
 
     private func hello(_ app: String) -> [String: Any] {
-        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID]
+        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID, "voice_replies": voiceReplies]
     }
 
     @discardableResult
@@ -414,7 +428,8 @@ final class Wife: ObservableObject {
         let new = !chat.has(id)
         let newVoice = voice.map { new || chat.voice(id) != $0 } ?? false
         if new {
-            chat.add(Item(id: id, his: false, t: (message["t"] as? NSNumber)?.int64Value ?? Crypto.now(),
+            let rawT = (message["t"] as? NSNumber)?.int64Value ?? Crypto.now()
+            chat.add(Item(id: id, his: false, t: nextChatTime(rawT),
                           kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
                      voice: voice)
         } else if let voice, newVoice {                              // her voice for words already here
@@ -428,9 +443,25 @@ final class Wife: ObservableObject {
         items = chat.items
         if !front, new {
             notify(message["link"] == nil ? text : "给你看这个：\(text)")
-        } else if front, let voice, newVoice, !inCall, !sleeping, !muted,
-                  voiceReplies || Date().timeIntervalSince(lastVoiceSent) < 120 {
-            player.play(id, voice, rate: 48000, mix: computerAudio.messageMix)
+        } else if newVoice, canAutoPlayVoice {
+            let stream = (message["relay_stream"] as? NSNumber)?.uint64Value
+            if let stream, computerAudio.relayedVoice(stream) { return }
+            autoVoiceQueue.append((id, stream))
+            playNextVoice()
+        }
+    }
+
+    private var canAutoPlayVoice: Bool {
+        front && autoPlayVoice && !inCall && !sleeping && !muted && !computerAudio.settling
+    }
+
+    private func playNextVoice() {
+        guard !autoVoiceQueue.isEmpty else { return }
+        guard canAutoPlayVoice else { autoVoiceQueue.removeAll(); return }
+        while !autoVoiceQueue.isEmpty && player.playing == nil && !computerAudio.hasLiveVoice {
+            let (id, stream) = autoVoiceQueue.removeFirst()
+            if let stream, computerAudio.relayedVoice(stream) { continue }
+            if let voice = chat.voice(id) { player.play(id, voice, rate: 48000, mix: computerAudio.messageMix) }
         }
     }
 
@@ -452,7 +483,6 @@ final class Wife: ObservableObject {
     }
 
     func sendVoice(_ recording: Data, ms: Int) {
-        lastVoiceSent = Date()
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .voice, text: "", ms: ms, pending: true),
              voice: recording)
     }
@@ -470,6 +500,8 @@ final class Wife: ObservableObject {
     }
 
     private func post(_ item: Item, voice: Data? = nil, photo: Data? = nil) {
+        var item = item
+        item.t = nextChatTime(item.t)
         chat.add(item, voice: voice, photo: photo)
         items = chat.items
         if connected, awake == true {
@@ -477,6 +509,10 @@ final class Wife: ObservableObject {
         } else if !connected {
             connect()
         }
+    }
+
+    private func nextChatTime(_ rawT: Int64) -> Int64 {
+        max(rawT, (chat.items.last?.t ?? 0) + 1)
     }
 
     private func wire(_ item: Item) -> [String: Any] {
@@ -508,6 +544,7 @@ final class Wife: ObservableObject {
     }
 
     func play(_ item: Item) {
+        autoVoiceQueue.removeAll()
         if player.playing == item.id {
             player.stop()
             return

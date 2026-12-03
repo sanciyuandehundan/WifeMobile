@@ -32,6 +32,14 @@ struct SettingsView: View {
                             }
                         }
                         .tint(P.accent)
+                        Toggle(isOn: $wife.autoPlayVoice) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("收到语音自动播放").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("收到她发来的语音消息时自动播放。正在通话、哄睡或音频中转实时播放她时不会重复叠播。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
                     }
                     Card {
                         Heading("电脑")

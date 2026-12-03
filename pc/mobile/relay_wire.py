@@ -18,6 +18,8 @@ CONTROL, MEDIA, WIFE, BED, SCRIPT, WIFE_STEREO, MESSAGE = range(7)
 HEADER = struct.Struct("!BQQQ")  # track, route generation, stream ID, first 48 kHz output sample
 LENGTH = struct.Struct("!I")
 SEQ = struct.Struct("!Q")
+BLE_OVERHEAD = SEQ.size + 16
+BLE_MEDIA_20MS_SIZE = HEADER.size + BLE_OVERHEAD + 160  # 20 ms at 64 kbps CBR
 MAX_RECORD = 16384
 MAX_MESSAGE = 4 * 1024 * 1024
 MESSAGE_PIECE = 512  # Leave room for audio between reliable writes even at a small GATT MTU.
@@ -116,6 +118,7 @@ class BLE:
         self.window = ReplayWindow()
         self.messages = MessageParts()
         self.session = False
+        self.media_20ms = False
         self._ctrl: deque[bytes] = deque()
         self._audio: deque[bytes] = deque()
         self._messages: deque[bytes] = deque()
@@ -137,6 +140,7 @@ class BLE:
         peer = unb64(sealed["e"])
         wire = cls(conn, ble_keys(private, peer, device.key, hello, peer), device)
         wire.session = sealed.get("messages") is True
+        wire.media_20ms = sealed.get("media_20ms") is True
         return wire
 
     @property
@@ -176,7 +180,7 @@ class BLE:
         return seq + self.out.encrypt(nonce, data, BLE_HELLO + seq)
 
     def send(self, data, *, reliable=False):
-        if self.closed or len(data) + 24 > MAX_RECORD:
+        if self.closed or len(data) + BLE_OVERHEAD > MAX_RECORD:
             return False
         if reliable:
             if len(self._ctrl) >= 64:
@@ -190,31 +194,29 @@ class BLE:
         return True
 
     async def _audio_between_chunks(self):
-        if self._audio and len(self._audio[0]) + 24 <= self.conn.max_audio_size:
+        # A framed CTRL_RX record must stay contiguous on that characteristic.
+        for _ in range(len(self._audio)):
+            if not self._audio or len(self._audio[0]) + BLE_OVERHEAD > self.conn.max_audio_size:
+                break
             await self.conn.write_audio(self._seal(self._audio.popleft()))
 
     async def _drain(self):
         try:
             while not self._closed:
+                await self._audio_between_chunks()
                 if self._ctrl:
-                    await self.conn.write_ctrl(frame(self._seal(self._ctrl.popleft())))
+                    data = self._ctrl.popleft()
+                elif self._audio and len(self._audio[0]) + BLE_OVERHEAD > self.conn.max_audio_size:
+                    data = self._audio.popleft()
+                elif self._messages:
+                    data = self._next_message()
+                elif self._audio:
                     continue
-                for _ in range(3):
-                    if not self._audio or self._ctrl:
-                        break
-                    packet = self._seal(self._audio.popleft())
-                    if len(packet) <= self.conn.max_audio_size:
-                        await self.conn.write_audio(packet)
-                    else:
-                        await self.conn.write_ctrl(frame(packet))
-                if self._ctrl:
-                    continue
-                if self._messages:
-                    await self.conn.write_ctrl(frame(self._seal(self._next_message())),
-                                               between_chunks=self._audio_between_chunks)
-                elif not self._audio:
+                else:
                     self._wake.clear()
                     await self._wake.wait()
+                    continue
+                await self.conn.write_ctrl(frame(self._seal(data)), between_chunks=self._audio_between_chunks)
         except (OSError, EOFError, asyncio.CancelledError):
             self.close()
 
@@ -290,12 +292,12 @@ class USB:
 
 
 class Opus:
-    def __init__(self, channels, *, bluetooth=False):
+    def __init__(self, channels, *, bluetooth=False, frame_ms=10):
         self.layout = "mono" if channels == 1 else "stereo"
         self.encoder = av.CodecContext.create("libopus", "w")
         self.encoder.sample_rate, self.encoder.layout, self.encoder.format = 48000, self.layout, "s16"
         self.encoder.bit_rate = 64000 if channels == 2 else 32000
-        self.encoder.options = {"frame_duration": "10", "application": "lowdelay"}
+        self.encoder.options = {"frame_duration": str(frame_ms), "application": "lowdelay"}
         if bluetooth:
             self.encoder.options = {**self.encoder.options, "vbr": "off"}
         self.encoder.open()

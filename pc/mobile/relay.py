@@ -15,7 +15,8 @@ from cryptography.exceptions import InvalidTag
 from wife_addon import WifeError
 
 from . import ble, relay_capture, usbmux
-from .relay_wire import BED, CONTROL, HEADER, MEDIA, MESSAGE, SCRIPT, WIFE, WIFE_STEREO, BLE, Opus, USB, fields, metadata, record
+from .relay_wire import (BED, BLE_MEDIA_20MS_SIZE, CONTROL, HEADER, MEDIA, MESSAGE, SCRIPT, WIFE, WIFE_STEREO,
+                         BLE, Opus, USB, fields, metadata, record)
 
 logger = logging.getLogger("mobile.relay")
 PRIORITIES = {"usb": 2, "bluetooth": 1, "wireless": 0}
@@ -51,6 +52,7 @@ class Path:
     fault: bool = False
     chat: bool = False
     media: int = 0
+    media_ms: int = 10
 
     @property
     def usb(self) -> bool:
@@ -313,7 +315,8 @@ class Relay:
             elif self.active is not None:
                 try:
                     await self._lease(self.active, True)
-                    self.active.send(CONTROL, self.active.media, payload=metadata({"action": "active"}))
+                    self.active.send(CONTROL, self.active.media,
+                                     payload=metadata({"action": "active", "media_ms": self.active.media_ms}))
                 except (OSError, TimeoutError, WifeError) as exc:
                     await self._failed(self.active, exc)
             try:
@@ -354,7 +357,10 @@ class Relay:
             await self._lease(wanted, True)
             self.capture = await self.open_capture(self.settings["relay_endpoint"])
             wanted.media += 1
-            if not wanted.control("active", wanted.media):
+            wire = wanted.wire
+            wanted.media_ms = (20 if isinstance(wire, BLE) and wire.media_20ms
+                               and wire.conn.max_audio_size >= BLE_MEDIA_20MS_SIZE else 10)
+            if not wanted.control("active", wanted.media, media_ms=wanted.media_ms):
                 raise OSError("手机已经断开")
             self.capture_task = asyncio.create_task(self._media(wanted, self.capture))
         except (OSError, TimeoutError, asyncio.TimeoutError, WifeError, ValueError) as exc:
@@ -371,9 +377,11 @@ class Relay:
 
     async def _media(self, path, process):
         try:
-            opus = None if path.raw_pcm else Opus(2, bluetooth=path.bluetooth)
-            for sample in itertools.count(0, relay_capture.FRAME):
-                pcm = await process.stdout.readexactly(relay_capture.BYTES)
+            blocks = path.media_ms // 10
+            opus = None if path.raw_pcm else Opus(2, bluetooth=path.bluetooth, frame_ms=path.media_ms)
+            for sample in itertools.count(0, relay_capture.FRAME * blocks):
+                # WASAPI loopback may stop producing blocks on a quiet endpoint without closing it.
+                pcm = await process.stdout.readexactly(relay_capture.BYTES * blocks)
                 if not path.send(MEDIA, path.media, sample=sample, payload=opus.encode(pcm) if opus else pcm):
                     break
         except (OSError, EOFError, ValueError) as exc:
@@ -395,6 +403,7 @@ class Relay:
                 path.control("sleep", on=True)
             else:
                 self.waiting.add(sid)
+            return path
         else:
             self.result(sid, False, 0)
 

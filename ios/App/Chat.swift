@@ -9,7 +9,7 @@ struct Item: Identifiable, Codable, Equatable {
 
     let id: String
     let his: Bool
-    let t: Int64                    // ms
+    var t: Int64                    // ms
     var kind: Kind
     var text: String                // typed or said; under his voice what she heard, with hers what she said
     var ms = 0                      // a voice message's length
@@ -43,7 +43,6 @@ final class Chat {
         if let voice { try? voice.write(to: file(item.id, "opus")) }
         if let photo { try? photo.write(to: file(item.id, "jpg")) }
         items.append(item)
-        items.sort { $0.t < $1.t }
         save()
     }
 

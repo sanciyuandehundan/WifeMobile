@@ -88,6 +88,16 @@ public struct RelayMessageParts {
     }
 }
 
+public enum RelayMediaGap {
+    public static let window: UInt64 = 480 * 24
+
+    public static func concealment(gap: UInt64, frames: UInt64, waited: Double, reorderWait: Double) -> UInt64? {
+        guard gap > window || waited >= reorderWait else { return nil }
+        // Keep the decoder continuous without replaying hundreds of milliseconds of missing audio.
+        return min(gap, 960) / frames
+    }
+}
+
 public struct ReplayWindow {
     public private(set) var highest: UInt64 = 0
     public private(set) var mask: UInt64 = 0

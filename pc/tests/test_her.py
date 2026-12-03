@@ -182,6 +182,54 @@ async def test_her_answer_as_she_writes_it_goes_to_the_phone_that_asked(her):
     assert link.sent[-1] == {"type": "reply", "turn": 9, "text": "欢迎", "final": False}
 
 
+async def test_voice_preference_applies_to_spontaneous_replies_without_queueing_on_bluetooth(her):
+    device, link = Device(b"voiceone", "phone", b"k" * 32, 0), session()
+    her.connected(link, device)
+    ble_sent = []
+    her.phones[device.dev].bluetooth = NS(closed=False, message=ble_sent.append)
+    link.on_message({"type": "hello", "app": "open", "voice_replies": True})
+    assert her._subscription()["desktop_audio"] and not her._subscription()["audio_owner"]
+    her._reply({"turn_id": 10, "text": "你回来啦", "source": "auto", "voiced": False}, True)
+    await settle()
+    text, voice = [m for m in link.sent if m["type"] == "her"]
+    assert text["id"] == voice["id"] and "opus" not in text and voice["opus"] and voice["ms"] == 500
+    assert [name for name, _ in her.client.asked] == ["tts"]
+    assert not ble_sent
+
+    link.on_message({"type": "prefs", "voice_replies": False})
+    her._reply({"turn_id": 11, "text": "在这里呢", "source": "auto"}, True)
+    assert link.sent[-1]["text"] == "在这里呢" and "opus" not in link.sent[-1]
+
+    link.on_message({"type": "prefs", "voice_replies": True})
+    her.call = NS(phone=her.phones[device.dev], near=True)
+    her._reply({"turn_id": 12, "text": "听到了", "source": "auto", "voiced": False}, True)
+    await settle()
+    assert link.sent[-1]["text"] == "听到了" and "opus" not in link.sent[-1]
+    assert [name for name, _ in her.client.asked] == ["tts"]
+
+
+async def test_spontaneous_voice_reuses_relay_audio_and_marks_only_the_listening_phone(her):
+    devices = [Device(id, "phone", b"k" * 32, 0) for id in (b"listen01", b"listen02")]
+    links = [session(), session()]
+    for device, link in zip(devices, links):
+        her.connected(link, device)
+        link.on_message({"type": "hello", "app": "open", "voice_replies": True})
+    path = NS(wire=NS(device=devices[0]))
+    her.relay = NS(audio_start=lambda _: path, streams={12: path}, audio_chunk=lambda *_: None,
+                   audio_end=lambda sid, _: her.relay.streams.pop(sid))
+    her._reply({"turn_id": 10, "text": "听我说", "voiced": True}, True)
+    her._audio_start({"stream_id": 12, "turn_id": 10, "kind": "relay"})
+    her._missing_voice(10, None)
+    her._audio_chunk(12, np.full(16000, 100, dtype=np.int16).tobytes())
+    her._audio_end(12, True)
+    her._missing_voice(10, None)
+    await asyncio.sleep(0)
+    assert not her.client.asked
+    first, second = [link.sent[-1] for link in links]
+    assert first["opus"] == second["opus"] and first["ms"] == 500
+    assert first["relay_stream"] == 12 and "relay_stream" not in second
+
+
 @pytest.mark.parametrize("kind", ["say", "voice", "sleep"])
 async def test_bedtime_goes_to_one_phone_as_stereo_then_drains(her, kind):
     device = Device(b"s" * 8, "iPhone", b"k" * 32, 0)

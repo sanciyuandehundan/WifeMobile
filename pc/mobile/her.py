@@ -42,6 +42,7 @@ class Phone:
     app: str = "standby"                      # hello: open (in front), standby (Android's service), fetch (iOS)
     talked: list = field(default_factory=list)          # his items waiting for her, one at a time
     sleep: bool = False
+    voice_replies: bool = False
     ble_waiting: str | None = None
 
     @property
@@ -101,7 +102,7 @@ class Her:
         self.bed: Bed | None = None
         self.sleep_supported = False
         self._asking: Phone | None = None          # whose words she is answering (her reply as it is written goes there)
-        self._streams: dict[int, dict] = {}        # her voice for words said while he is away, by stream
+        self._streams: dict[int, dict] = {}        # live or recorded voice by stream
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}   # turn → her item and the phones that got it
         self._tasks: list[asyncio.Task] = []
         self._subscription_lock = asyncio.Lock()
@@ -216,12 +217,16 @@ class Her:
                 return
             phone.app = str(message.get("app") or "open")
             phone.sleep = bool(message.get("sleep"))
+            phone.voice_replies = message.get("voice_replies") is True
             phone.send(self._state())
             if self.avatar and message.get("avatar_id") != self.avatar_id:
                 phone.send(self.avatar)
             if bluetooth and self.card:
                 phone.send(self.card)
             self._send_waiting(phone)
+            self._listen()
+        elif kind == "prefs":
+            phone.voice_replies = message.get("voice_replies") is True
             self._listen()
         elif kind == "pace" and phone.session is not None:
             phone.session.ping_every = float(message.get("ping") or 5)
@@ -317,10 +322,7 @@ class Her:
             return
         mine = self._her([phone], reply)
         if not live and (kind == "voice" or item.get("voice")):
-            audio = await asyncio.to_thread(client.request, "tts", {"text": reply, "emotion": result.get("emotion")},
-                                            timeout=90)
-            mine["opus"], mine["ms"] = her_recording(audio.data)
-            self._keep(mine, [phone])
+            await self._voice(mine, [phone], result.get("emotion"))
 
     async def _sleep(self, phone, **request):
         client = self.client
@@ -393,10 +395,24 @@ class Her:
         self._keep(item, phones)
         return item
 
-    def _keep(self, item: dict, phones: list[Phone]) -> None:
+    def _keep(self, item: dict, phones: list[Phone], *, relay_phone=None, stream_id=None) -> None:
         for phone in phones:
-            phone.outbox.put(item)
-            phone.send(item)
+            message = {**item, "relay_stream": stream_id} if phone.device.dev == relay_phone else item.copy()
+            phone.outbox.put(message)
+            phone.send(message)
+
+    async def _voice(self, item, phones, emotion):
+        if self.client is None or self.call is not None:
+            return
+        try:
+            audio = await asyncio.to_thread(self.client.request, "tts", {"text": item["text"], "emotion": emotion},
+                                            timeout=90)
+            item["opus"], item["ms"] = her_recording(audio.data)
+        except (OSError, TimeoutError, WifeError, ValueError) as exc:
+            logger.warning("没能生成手机语音消息：%s", exc)
+            return
+        if self.call is None:
+            self._keep(item, phones)
 
     @staticmethod
     def _send_waiting(phone: Phone) -> None:
@@ -514,7 +530,7 @@ class Her:
             client.on("relay.script", lambda b: later(self.relay.script, b))
         client.on("reply.delta", lambda b: later(self._reply, b, False))
         client.on("reply.final", lambda b: later(self._reply, b, True))
-        client.on("reply.cancel", lambda b: later(self._tell_all, {"type": "cancel", "turn": b.get("turn_id")}))
+        client.on("reply.cancel", lambda b: later(self._cancel_reply, b.get("turn_id")))
         client.on("presence", lambda b: later(self._presence, bool(b.get("away"))))
         client.on("share", lambda b: later(self._share, b))
         client.on("message", lambda b: later(self._written, b))
@@ -535,7 +551,10 @@ class Her:
         context = (None if call.near else OUT) if call else OUT if self.away and using else \
             REACHABLE if self.away else ON_PHONE if using else None
         audio = call is not None or self.bed is not None or self.away
-        return {"topics": TOPICS, "audio": audio, "audio_owner": audio, "context": context,
+        record_at_desk = not audio and any(p.connected and p.app == "open" and p.voice_replies
+                                           for p in self.phones.values())
+        return {"topics": TOPICS, "audio": audio or record_at_desk, "audio_owner": audio, "context": context,
+                **({"desktop_audio": True} if record_at_desk else {}),
                 **({"mobile_call": call.phone.device.dev.hex()} if call and call.phone.sleep else
                    {"mobile_call": ""} if self.sleep_supported else {})}
 
@@ -574,8 +593,26 @@ class Her:
             phone.send(live)
         if final and phones and live["text"]:
             item = self._her(phones, live["text"])
-            if self.away and self.call is None:        # her voice for it is being recorded
-                self._turns[body.get("turn_id")] = (item, phones)
+            wants_voice = [p for p in phones if self.away or p.voice_replies]
+            if self.call is not None or not wants_voice:
+                return
+            turn, emotion = body.get("turn_id"), body.get("emotion")
+            if self._recording(turn) or body.get("voiced", self.away):
+                self._turns[turn] = (item, wants_voice)
+                self.loop.call_later(10, self._missing_voice, turn, emotion)
+            else:
+                asyncio.create_task(self._voice(item, wants_voice, emotion))
+
+    def _recording(self, turn):
+        return any("pcm" in stream and stream["turn"] == turn for stream in self._streams.values())
+
+    def _missing_voice(self, turn, emotion):
+        if not self._recording(turn) and (entry := self._turns.pop(turn, None)) is not None:
+            asyncio.create_task(self._voice(*entry, emotion=emotion))
+
+    def _cancel_reply(self, turn):
+        self._turns.pop(turn, None)
+        self._tell_all({"type": "cancel", "turn": turn})
 
     def _written(self, body: dict) -> None:
         """A message she wrote for his phone while he is away (WifeBody mind/sandbox.py message_phone, her doing's own
@@ -598,9 +635,14 @@ class Her:
 
     def _audio_start(self, body: dict) -> None:
         sid, rate, channels = body["stream_id"], int(body.get("sample_rate", 32000)), int(body.get("channels", 1))
-        if self.relay is not None and body.get("kind") in ("relay", "relay-bed"):
-            self.relay.audio_start(body)
-            return
+        relay = body.get("kind") in ("relay", "relay-bed")
+        relay_phone = None
+        if relay:
+            path = self.relay.audio_start(body) if self.relay is not None else None
+            if body["kind"] == "relay-bed":
+                return
+            if path is not None:
+                relay_phone = path.wire.device.dev
         if body.get("kind") == "sleep":
             phone = next((p for p in self.phones.values() if p.device.dev.hex() == body.get("session")
                           and p.wireless and p.sleep), None)
@@ -612,29 +654,30 @@ class Her:
                 self.loop.run_in_executor(None, self.client.request, "mobile.sleep",
                                           {"session": body["session"], "on": False})
             return
-        voice = self.call.voice if self.call is not None else self.bed.voice if self.bed is not None else None
+        output = self.call or self.bed
+        voice = output.voice if output is not None and not relay else None
+        stream = self._streams[sid] = {}
         if voice is not None:
             voice.start(sid, rate, channels)
-            self._streams[sid] = {"live": voice}
-        else:
-            self._streams[body["stream_id"]] = {"turn": body.get("turn_id"), "rate": int(body.get("sample_rate", 32000)),
-                                                "channels": int(body.get("channels", 1)), "pcm": bytearray()}
+            stream["live"] = voice
+        if self.call is None or relay:
+            stream.update(turn=body.get("turn_id"), rate=rate, channels=channels, pcm=bytearray(), relay=relay,
+                          relay_phone=relay_phone)
 
     def _audio_chunk(self, stream_id: int, data: bytes) -> None:
         if self.relay is not None and stream_id in self.relay.streams:
             self.relay.audio_chunk(stream_id, data)
         elif self.bed is not None and self.bed.stream == stream_id:
             self.bed.voice.chunk(stream_id, data)
-        elif (stream := self._streams.get(stream_id)) is not None:
+        if (stream := self._streams.get(stream_id)) is not None:
             if "live" in stream:
                 stream["live"].chunk(stream_id, data)
-            else:
+            if "pcm" in stream:
                 stream["pcm"] += data
 
     def _audio_end(self, stream_id: int, whole: bool) -> None:
         if self.relay is not None and stream_id in self.relay.streams:
             self.relay.audio_end(stream_id, whole)
-            return
         if self.bed is not None and self.bed.stream == stream_id:
             bed = self.bed
             remaining = bed.voice.end_bed(stream_id)
@@ -651,14 +694,16 @@ class Her:
                 self._finished(stream_id, False)
                 if self.bed is not None:
                     self._bed_idle(self.bed)
+        elif not stream["relay"]:
+            self._finished(stream_id, whole)
+        if "pcm" not in stream:
             return
-        self._finished(stream_id, whole)
         entry = self._turns.pop(stream["turn"], None)
-        if whole and entry is not None and stream["pcm"]:
+        if whole and entry is not None and stream["pcm"] and self.call is None:
             item, phones = entry
             item["opus"], item["ms"] = encode_her(np.frombuffer(bytes(stream["pcm"]), dtype=np.int16), stream["rate"],
                                                   stream["channels"])
-            self._keep(item, phones)
+            self._keep(item, phones, relay_phone=stream["relay_phone"], stream_id=stream_id)
 
     def _played(self, stream_id: int) -> None:
         self._finished(stream_id, True)

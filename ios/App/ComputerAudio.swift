@@ -13,7 +13,10 @@ final class ComputerAudio: ObservableObject {
     @Published var bedVolume = 0.6 { didSet { mixer.bedGain = Float(bedVolume) } }
     var muted = false { didSet { mixer.muted = muted } }
     var messageMix: AVAudioMixerNode? { mixer.messageMix }
+    var hasLiveVoice: Bool { mixer.hasLiveVoice }
+    func relayedVoice(_ stream: UInt64) -> Bool { mixer.relayedVoice(stream) }
     var stopMessage: () -> Void = {}
+    var voiceEnded: () -> Void = {}
 
     private enum Via: Int, Hashable {
         case wireless = 0, bluetooth = 1, usb = 2
@@ -39,7 +42,7 @@ final class ComputerAudio: ObservableObject {
     private var offered: [Via: Route] = [:]
     @Published private var active: Route?
     private var mediaStream: UInt64 = 0
-    var activity: String? { active.map { $0.via.label + (settling ? " · 哄睡中" : " · 音频中转中") } }
+    var activity: String? { active.map { $0.via.label + (settling ? " · 哄睡中" : " · 中转中") } }
     private var lastPulse = 0.0
     private var lastReady = 0.0
     private var lastListen = 0.0
@@ -58,6 +61,7 @@ final class ComputerAudio: ObservableObject {
         usb.disconnected = { [weak self] in self?.lost(.usb) }
         ble.record = { [weak self] in self?.receive($0, via: .bluetooth) }
         mixer.report = { [weak self] stream, sample, whole, final in
+            if final { DispatchQueue.main.async { [weak self] in self?.voiceEnded() } }
             guard let self, let active = self.active else { return }
             self.send(active, final ? "played" : "progress", stream: stream, sample: sample, info: ["whole": whole])
         }
@@ -255,6 +259,7 @@ final class ComputerAudio: ObservableObject {
         guard enabled else { return }
         if record.track != .control {
             if path == active && mixer.running && (record.track != .media || record.stream == mediaStream) {
+                if record.track == .media { lastPulse = ProcessInfo.processInfo.systemUptime }
                 mixer.receive(record)
             }
             return
@@ -267,10 +272,11 @@ final class ComputerAudio: ObservableObject {
             if active == path && record.stream < mediaStream { return }
             if active != path || record.stream != mediaStream {
                 clear()
-                mixer.reset(wifi: via != .usb, bluetooth: via == .bluetooth)
+                let mediaFrames: Int32 = via == .bluetooth && (body["media_ms"] as? Int) == 20 ? 960 : 480
+                mixer.reset(wifi: via != .usb, bluetooth: via == .bluetooth, mediaFrames: mediaFrames)
                 mediaStream = record.stream
                 active = path
-                status = via.label + " · 音频中转中"
+                status = via.label + " · 中转中"
                 if wantsBed { send(path, "sleep", info: ["on": true]) }
             }
             lastPulse = ProcessInfo.processInfo.systemUptime

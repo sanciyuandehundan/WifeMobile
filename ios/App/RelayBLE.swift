@@ -26,6 +26,7 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     private var central: CBCentral?
     private var sessionToken: UInt64 = 0
     private var pending = Data()
+    private var pendingSequence: UInt64?
     private var outboundBuffer = Data()
     private var control: [RelayRecord] = []
     private var messages: [Data] = []
@@ -80,6 +81,7 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         session = false
         sessionToken &+= 1
         pending.removeAll(keepingCapacity: true)
+        pendingSequence = nil
         outboundBuffer.removeAll(keepingCapacity: true)
         control.removeAll()
         messages.removeAll()
@@ -187,12 +189,12 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         return parsed
     }
 
-    private func consumeControl(_ packet: Data) -> Bool {
+    private func consumeControl(_ packet: Data, reserved: UInt64?) -> Bool {
         if inbound != nil {
             guard packet.count >= 8 + 16 else { return false }
             let seqData = Data(packet.prefix(8))
             let seq = Self.uint64(seqData)
-            if !window.isFresh(seq) { return true }
+            if seq != reserved && !window.isFresh(seq) { return true }
             let body = packet.dropFirst(8)
             guard let inbound, let nonce = try? Self.nonce(seqData),
                   let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: body.dropLast(16), tag: body.suffix(16)),
@@ -229,8 +231,8 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
                                                   hello: packet, phone: phone) else { return false }
         inbound = SymmetricKey(data: keys.prefix(32))
         outbound = SymmetricKey(data: keys.suffix(32))
-        outboundBuffer = RelayRecord.frame(device + Crypto.seal(link, ["e": Crypto.b64(phone), "messages": true],
-                                                               aad: packet + device))
+        let capabilities: [String: Any] = ["e": Crypto.b64(phone), "messages": true, "media_20ms": true]
+        outboundBuffer = RelayRecord.frame(device + Crypto.seal(link, capabilities, aad: packet + device))
         flushOutbound()
         return true
     }
@@ -239,10 +241,11 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         guard inbound != nil else { return }
         if packet.count >= 8 + 16 {
             let seq = Self.uint64(Data(packet.prefix(8)))
-            if !window.isFresh(seq) { return }
+            if seq == pendingSequence || !window.isFresh(seq) { return }
         }
         if let parsed = openRecord(packet) {
             audioBadCount = 0
+            lastInbound = ProcessInfo.processInfo.systemUptime
             record(parsed)
         } else {
             audioBadCount += 1
@@ -324,10 +327,17 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
                         controlOK = false
                         break
                     }
+                    // Audio can advance the replay window while this reliable record spans several writes.
+                    if inbound != nil, pendingSequence == nil, size >= 24, pending.count >= 12 {
+                        let seq = Self.uint64(Data(pending.dropFirst(4).prefix(8)))
+                        if window.isFresh(seq) { pendingSequence = seq }
+                    }
                     guard pending.count >= size + 4 else { break }
                     let packet = Data(pending.dropFirst(4).prefix(size))
                     pending.removeFirst(size + 4)
-                    if !consumeControl(packet) {
+                    let reserved = pendingSequence
+                    pendingSequence = nil
+                    if !consumeControl(packet, reserved: reserved) {
                         close()
                         controlOK = false
                         break

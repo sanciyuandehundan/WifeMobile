@@ -73,6 +73,8 @@ final class RelayMixer {
         let id: UInt64
         let base: UInt64
         let decoder: OpaquePointer?
+        let frames: Int32
+        var hasAudio = false
         var expected: UInt64 = 0
         var queued: [UInt64: Data] = [:]
         var gapAt: TimeInterval?
@@ -83,9 +85,10 @@ final class RelayMixer {
         var scriptAt: UInt64?
         var played: UInt64 { ring_position(lane.ring) >= base ? ring_position(lane.ring) - base : 0 }
 
-        init(_ lane: Lane, id: UInt64, wifi: Bool) {
+        init(_ lane: Lane, id: UInt64, wifi: Bool, frames: Int32 = 480) {
             self.lane = lane
             self.id = id
+            self.frames = frames
             base = ring_clear(lane.ring)
             var status: Int32 = 0
             decoder = wifi ? opus_decoder_create(48000, lane.channels, &status) : nil
@@ -93,19 +96,19 @@ final class RelayMixer {
 
         deinit { if let decoder { opus_decoder_destroy(decoder) } }
 
-        func write(_ data: Data?) -> Bool {
-            var samples = [Float](repeating: 0, count: 480 * Int(lane.channels))
+        func write(_ data: Data?, live: Bool) -> Bool {
+            var samples = [Float](repeating: 0, count: Int(frames * lane.channels))
             if let decoder {
                 let count: Int32
                 if let data {
                     count = data.withUnsafeBytes { bytes in
                         opus_decode_float(decoder, bytes.bindMemory(to: UInt8.self).baseAddress,
-                                          Int32(data.count), &samples, 480, 0)
+                                          Int32(data.count), &samples, frames, 0)
                     }
                 } else {
-                    count = opus_decode_float(decoder, nil, 0, &samples, 480, 0)
+                    count = opus_decode_float(decoder, nil, 0, &samples, frames, 0)
                 }
-                guard count == 480 else { return false }
+                guard count == frames else { return false }
             } else if let data {
                 guard data.count == samples.count * 2 else { return false }
                 data.withUnsafeBytes { bytes in
@@ -114,7 +117,9 @@ final class RelayMixer {
                     }
                 }
             }
-            return ring_write(lane.ring, samples, 480)
+            let written = ring_write(lane.ring, samples, UInt32(frames))
+            if written && data != nil { hasAudio = true }
+            return written || live
         }
     }
 
@@ -138,16 +143,19 @@ final class RelayMixer {
     private var streams: [RelayRecord.Track: Stream] = [:]
     private var early: [RelayRecord] = []
     private var canceled: [UInt64] = []
+    private var heard: [UInt64] = []
     private var limiter: AVAudioUnit?
     let pose = HeadPose()
     private(set) var running = false
     var messageMix: AVAudioMixerNode? { running ? mix : nil }
+    var hasLiveVoice: Bool { streams[.wife] != nil || streams[.wifeStereo] != nil }
     var report: (UInt64, UInt64, Bool, Bool) -> Void = { _, _, _, _ in }
     var mediaGain: Float = 0.8
     var wifeGain: Float = 0.8
     var bedGain: Float = 0.6
     var muted = false
     private var wifi = false
+    private var mediaFrames: Int32 = 480
     private var gapWait = 0.0
     private var lastProgress = 0.0
 
@@ -213,14 +221,21 @@ final class RelayMixer {
         audio.release(.relay)
     }
 
-    func reset(wifi: Bool, bluetooth: Bool = false) {
+    func reset(wifi: Bool, bluetooth: Bool = false, mediaFrames: Int32 = 480) {
         self.wifi = wifi
+        self.mediaFrames = mediaFrames
         gapWait = bluetooth ? 0.045 : wifi ? 0.035 : 0
         ring_set_target(media.ring, bluetooth ? 60 : wifi ? 35 : 20)
         for track in Array(streams.keys) { finish(track, whole: false) }
         early.removeAll()
         canceled.removeAll()
         for lane in [media, wife, stereo, bed] { lane.node.volume = 0 }
+    }
+
+    func relayedVoice(_ id: UInt64) -> Bool {
+        heard.contains(id) || [streams[.wife], streams[.wifeStereo]].compactMap { $0 }.contains {
+            $0.id == id && ($0.hasAudio || !$0.queued.isEmpty)
+        }
     }
 
     private func lane(_ track: RelayRecord.Track) -> Lane? {
@@ -266,9 +281,11 @@ final class RelayMixer {
             stream.scripts.append((record.sample, script))
             return
         }
-        guard let lane = lane(record.track), record.sample % 480 == 0 else { return }
+        let live = record.track == .media
+        let frames = live ? mediaFrames : 480
+        guard let lane = lane(record.track), record.sample % UInt64(frames) == 0 else { return }
         if record.track == .media, streams[.media] == nil {
-            let stream = Stream(lane, id: record.stream, wifi: wifi)
+            let stream = Stream(lane, id: record.stream, wifi: wifi, frames: frames)
             stream.expected = record.sample
             streams[.media] = stream
         }
@@ -277,10 +294,11 @@ final class RelayMixer {
             return
         }
         guard record.sample >= stream.expected else { return }
-        if record.sample - stream.expected > 480 * 12 {
-            // A discontinuity is not recoverable, and replaying the missing time would make the game late.
+        let gap = record.sample - stream.expected
+        if live {
+            if gap > RelayMediaGap.window { stream.queued.removeAll(keepingCapacity: true) }
+        } else if gap > 480 * 12 {
             finish(record.track, whole: false)
-            if record.track == .media { receive(record) }
             return
         }
         stream.queued[record.sample] = record.payload
@@ -289,16 +307,31 @@ final class RelayMixer {
 
     private func pump(_ track: RelayRecord.Track, _ stream: Stream) {
         let now = ProcessInfo.processInfo.systemUptime
+        let live = track == .media
+        let frames = UInt64(stream.frames)
         while true {
             if let data = stream.queued.removeValue(forKey: stream.expected) {
-                if !stream.write(data) { finish(track, whole: false); return }
-                stream.expected += 480
+                if !stream.write(data, live: live) {
+                    if live { _ = stream.write(nil, live: true) }
+                    else { finish(track, whole: false); return }
+                }
+                stream.expected += frames
                 stream.gapAt = nil
             } else if !stream.queued.isEmpty || (stream.final ?? 0) > stream.expected {
                 if stream.gapAt == nil { stream.gapAt = now }
-                if now - stream.gapAt! < gapWait { break }
-                if !stream.write(nil) { finish(track, whole: false); return }
-                stream.expected += 480
+                let waited = now - stream.gapAt!
+                if live, let next = stream.queued.keys.min() {
+                    guard let conceal = RelayMediaGap.concealment(gap: next - stream.expected, frames: frames,
+                                                                 waited: waited, reorderWait: gapWait) else { break }
+                    if stream.decoder != nil {
+                        for _ in 0..<conceal { _ = stream.write(nil, live: true) }
+                    }
+                    stream.expected = next
+                } else {
+                    if waited < gapWait { break }
+                    if !stream.write(nil, live: false) { finish(track, whole: false); return }
+                    stream.expected += frames
+                }
             } else {
                 break
             }
@@ -317,6 +350,10 @@ final class RelayMixer {
     private func finish(_ track: RelayRecord.Track, whole: Bool) {
         guard let stream = streams.removeValue(forKey: track) else { return }
         if track == .wife || track == .wifeStereo {
+            if stream.played > 0 && stream.hasAudio {
+                if heard.count == 32 { heard.removeFirst() }
+                heard.append(stream.id)
+            }
             report(stream.id, min(stream.final ?? stream.played, stream.played), whole, true)
             foley.filter { $0.key == stream.id }.forEach { $0.player.stop() }
             foley.removeAll { $0.key == stream.id }

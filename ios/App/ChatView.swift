@@ -60,6 +60,7 @@ struct ChatView: View {
                 Text(wife.her).font(.system(size: 17, weight: .bold)).foregroundStyle(P.text)
                 Label(status, systemImage: wife.sleeping ? "moon.fill" : "circle.fill")
                     .font(.footnote).foregroundStyle(wife.sleeping ? P.nightLight : P.muted)
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             Spacer()
             Button { computerAudio = true } label: {

@@ -4,6 +4,13 @@ import XCTest
 import WifeLink
 
 final class RelayTests: XCTestCase {
+    func testLiveMediaWaitsForReorderingAndSkipsLongGaps() {
+        XCTAssertNil(RelayMediaGap.concealment(gap: 960, frames: 960, waited: 0.03, reorderWait: 0.045))
+        XCTAssertEqual(RelayMediaGap.concealment(gap: 960, frames: 960, waited: 0.05, reorderWait: 0.045), 1)
+        XCTAssertEqual(RelayMediaGap.concealment(gap: 9600, frames: 480, waited: 0.05, reorderWait: 0.035), 2)
+        XCTAssertEqual(RelayMediaGap.concealment(gap: 14400, frames: 960, waited: 0, reorderWait: 0.045), 1)
+    }
+
     func testWireRecordUsesPCByteOrder() throws {
         let record = RelayRecord(.wife, route: 42, stream: 9, sample: 480, payload: Data([1, 2, 3]))
         let bytes: [UInt8] = [2, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 9,

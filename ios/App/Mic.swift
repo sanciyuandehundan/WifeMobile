@@ -136,6 +136,7 @@ final class Recorder: ObservableObject {
 /// Plays one voice message at a time: his recorded at 16 kHz, hers at 48 kHz.
 final class Player: ObservableObject {
     @Published private(set) var playing: String?
+    var finished: () -> Void = {}
     private let audio = PhoneAudio.shared
     private var player: AVAudioPlayerNode?
     private var ownsSession = false
@@ -159,7 +160,10 @@ final class Player: ObservableObject {
         playing = id
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
             DispatchQueue.main.async {
-                if let self, self.player === player { self.stop() }
+                if let self, self.player === player {
+                    self.stop()
+                    self.finished()
+                }
             }
         }
         do {

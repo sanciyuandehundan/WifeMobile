@@ -1,8 +1,11 @@
 import asyncio
 import json
 import plistlib
+import shutil
 import socket
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import av
@@ -203,7 +206,8 @@ def test_public_wireless_requires_explicit_permission():
 class FakeBLEConnection:
     """In-memory mock of BLEConnection verifying MTU chunking and separate reliable/audio paths."""
 
-    def __init__(self, device: Device, *, max_ctrl_size: int = 23, max_audio_size: int = 180, messages=False):
+    def __init__(self, device: Device, *, max_ctrl_size: int = 23, max_audio_size: int = 180,
+                 messages=False, media_20ms=False):
         self.device = device
         self.max_ctrl_size = max_ctrl_size
         self.max_audio_size = max_audio_size
@@ -220,10 +224,12 @@ class FakeBLEConnection:
         self.received_audio: list[tuple] = []
         self.drop_next_audio = False
         self.messages = messages
+        self.media_20ms = media_20ms
         self.assembled = MessageParts()
         self.received_messages = []
         self.arrived = asyncio.Event()
         self.write_gate: asyncio.Event | None = None
+        self.on_ctrl_chunk = lambda: None
 
     async def until(self, predicate):
         async def wait():
@@ -278,7 +284,8 @@ class FakeBLEConnection:
                     assert packet.startswith(BLE_HELLO) and len(packet) == 36
                     private, public = x25519_pair()
                     self._phone_keys = ble_keys(private, packet[4:], self.device.key, packet, public)
-                    proof = self.device.dev + seal(self.device.key, {"e": b64(public), "messages": self.messages},
+                    proof = self.device.dev + seal(self.device.key, {"e": b64(public), "messages": self.messages,
+                                                                     "media_20ms": self.media_20ms},
                                                    packet + self.device.dev)
                     self._phone_push(proof)
                 else:
@@ -287,6 +294,7 @@ class FakeBLEConnection:
                     if entry[0] == MESSAGE and (message := self.assembled.feed(*entry[1:])) is not None:
                         self.received_messages.append(message)
                     self.arrived.set()
+            self.on_ctrl_chunk()
             if between_chunks is not None and offset + self.max_ctrl_size < len(data):
                 await between_chunks()
 
@@ -425,6 +433,85 @@ async def test_ble_backpressure_drops_stale_audio_and_prioritizes_control():
         assert conn.received_audio[0][3] == 22 * 480
     finally:
         await wire.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ble_checks_audio_between_mtu_writes_even_during_large_reliable_records():
+    device = Device(b"audioint", "phone", bytes(range(32)), 0)
+    conn = FakeBLEConnection(device, max_ctrl_size=180, max_audio_size=524, messages=True)
+    wire = await BLE.authenticate(conn, {device.dev: device})
+    received = []
+
+    def ack():
+        received.append(len(conn.received_audio))
+        assert wire.send(record(PC_MEDIA, 7, sample=len(received) * 480, payload=b"frame"))
+
+    conn.on_ctrl_chunk = ack
+    message = {"type": "her", "opus": "a" * (24 * 1024)}
+    try:
+        assert wire.send(record(SCRIPT, 7, payload=b"x" * 2048), reliable=True)
+        assert wire.message(message)
+        await conn.until(lambda: conn.received_messages == [message] and len(conn.received_audio) == len(received))
+        assert received == list(range(len(received)))
+    finally:
+        await wire.aclose()
+
+
+@pytest.mark.parametrize("supports_20ms,mtu,frames", [(True, 524, 960), (False, 524, 480), (True, 180, 480)])
+async def test_ble_media_packet_duration_and_quiet_capture(supports_20ms, mtu, frames, monkeypatch):
+    device = Device(b"mediafmt", "phone", bytes(range(32)), 0)
+    conn = FakeBLEConnection(device, max_audio_size=mtu, media_20ms=supports_20ms)
+    wire = await BLE.authenticate(conn, {device.dev: device})
+    stdout = asyncio.StreamReader()
+
+    async def capture(_):
+        return SimpleNamespace(stdout=stdout)
+
+    async def stop(_):
+        pass
+
+    async def request(_, body):
+        return {"ready": body["ready"]}
+
+    monkeypatch.setattr(relay_capture, "stop", stop)
+    relay = Relay(lambda: {device.dev: device}, {"relay_endpoint": "fixed"}, request, lambda *_: None,
+                  open_capture=capture)
+    path = relay._new_path(wire, "bluetooth")
+    try:
+        await relay._switch(path)
+        await conn.until(lambda: bool(conn.received_ctrl))
+        assert json.loads(conn.received_ctrl[0][4]) == {"action": "active", "media_ms": frames // 48}
+        assert not path.fault and not relay.capture_task.done()
+        stdout.feed_data(bytes(frames * 4 * 2))
+        await conn.until(lambda: len(conn.received_audio) == 2)
+        assert [r[3] for r in conn.received_audio] == [0, frames]
+        decoder = av.CodecContext.create("opus", "r")
+        assert all(decoder.decode(av.Packet(r[4]))[0].samples == frames for r in conn.received_audio)
+        assert not path.fault and not relay.capture_task.done()
+        stdout.feed_eof()
+        await relay.capture_task
+        assert path.fault
+    finally:
+        await relay._switch(None)
+        await wire.aclose()
+
+
+def test_native_audio_ring_short_underrun_and_stereo(tmp_path):
+    compiler = shutil.which("clang") or shutil.which("gcc") or shutil.which("cl")
+    if compiler is None:
+        pytest.skip("native C compiler not available")
+    root = Path(__file__).resolve().parents[2] / "ios" / "WifeLink"
+    source = root / "Sources" / "AudioRing"
+    test = root / "Tests" / "NativeAudioRing" / "AudioRingTests.c"
+    binary = tmp_path / ("ring.exe" if sys.platform == "win32" else "ring")
+    if Path(compiler).stem.lower() == "cl":
+        flags = ["/nologo", "/std:c11", "/experimental:c11atomics", "/I", source / "include", f"/Fe:{binary}"]
+        libs = []
+    else:
+        flags = ["-std=c11", "-I", source / "include", "-o", binary]
+        libs = ["-lm"]
+    subprocess.run([compiler, *flags, source / "AudioRing.c", test, *libs], cwd=tmp_path, check=True)
+    subprocess.run([binary], check=True)
 
 
 @pytest.mark.asyncio

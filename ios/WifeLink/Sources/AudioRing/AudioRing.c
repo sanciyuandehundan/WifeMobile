@@ -13,6 +13,8 @@ struct AudioRing {
     _Atomic uint64_t read, write, floor;
     _Atomic uint32_t underruns, dropped;
     atomic_bool finished;
+    uint64_t seen_floor;
+    uint32_t starved;
     int primed;
 };
 
@@ -58,9 +60,11 @@ bool ring_write(AudioRing *r, const float *samples, uint32_t frames) {
 uint32_t ring_read(AudioRing *r, float *left, float *right, uint32_t frames, bool live) {
     uint64_t read = atomic_load_explicit(&r->read, memory_order_relaxed);
     const uint64_t floor = atomic_load_explicit(&r->floor, memory_order_acquire);
-    if (read < floor) {
-        read = floor;
+    if (floor != r->seen_floor) {
+        if (read < floor) read = floor;
+        r->seen_floor = floor;
         r->primed = 0;
+        r->starved = 0;
     }
     uint64_t write = atomic_load_explicit(&r->write, memory_order_acquire);
     uint64_t available = write - read;
@@ -83,6 +87,7 @@ uint32_t ring_read(AudioRing *r, float *left, float *right, uint32_t frames, boo
         else if (available + target / 3 < target + frames) --consume;
     }
     float *outputs[] = {left, right};
+    const uint32_t fade = r->rate * 5 / 1000;
     for (uint32_t c = 0; c < r->channels; c++) {
         for (uint32_t i = 0; i < take; i++) {
             float at = (float)i * consume / take;
@@ -90,14 +95,23 @@ uint32_t ring_read(AudioRing *r, float *left, float *right, uint32_t frames, boo
             uint32_t b = a + 1 < consume ? a + 1 : a;
             float x = r->samples[((read + a) % r->capacity) * r->channels + c];
             float y = r->samples[((read + b) % r->capacity) * r->channels + c];
-            outputs[c][i] = x + (at - a) * (y - x);
+            float gain = 1;
+            if (live && r->starved && i < fade) gain = (float)i / fade;
+            if (live && take < frames && take - i <= fade) gain *= (float)(take - i - 1) / fade;
+            outputs[c][i] = (x + (at - a) * (y - x)) * gain;
         }
         memset(outputs[c] + take, 0, (frames - take) * sizeof(float));
     }
     atomic_store_explicit(&r->read, read + consume, memory_order_release);
-    if (r->primed && take < frames) {
-        r->primed = 0;
-        atomic_fetch_add_explicit(&r->underruns, 1, memory_order_relaxed);
+    if (r->primed) {
+        if (take == frames) {
+            r->starved = 0;
+        } else {
+            if (!r->starved) atomic_fetch_add_explicit(&r->underruns, 1, memory_order_relaxed);
+            r->starved = (take ? 0 : r->starved) + frames - take;
+            // A small hole should not add another full prebuffer delay.
+            if (!live || r->starved >= r->rate * 120 / 1000) r->primed = 0;
+        }
     }
     return take;
 }
