@@ -19,11 +19,11 @@ final class ComputerAudio: ObservableObject {
     var voiceEnded: () -> Void = {}
 
     private enum Via: Int, Hashable {
-        case wireless = 0, bluetooth = 1, usb = 2
+        case bluetooth = 0, wireless = 1, usb = 2
         var label: String {
             switch self {
-            case .wireless: return "无线"
             case .bluetooth: return "蓝牙"
+            case .wireless: return "无线"
             case .usb: return "USB"
             }
         }

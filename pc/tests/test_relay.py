@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
-from mobile import ble, relay_capture, usbmux
+from mobile import ble, bt_pan, relay_capture, usbmux
 from mobile.crypto import b64, seal, x25519_pair
 from mobile.her import ADDON_ID, Her
 from mobile.relay import Relay, Wireless
@@ -358,7 +358,7 @@ async def test_ble_handshake_fragmentation_audio_datagrams_and_replay_window():
 
 
 @pytest.mark.asyncio
-async def test_relay_priority_usb_over_bluetooth_over_wireless_and_opus_on_bluetooth(monkeypatch):
+async def test_relay_priority_usb_over_wireless_over_bluetooth_and_opus_on_bluetooth(monkeypatch):
     device = Device(b"device02", "iphone", bytes(range(32)), 0)
     sent = []
     closed = []
@@ -397,6 +397,8 @@ async def test_relay_priority_usb_over_bluetooth_over_wireless_and_opus_on_bluet
 
     assert relay._choose(now) is usb
     relay._remove(usb)
+    assert relay._choose(now) is wifi
+    relay._remove(wifi)
     assert relay._choose(now) is bluetooth
 
     # Bluetooth path uses Opus compression (not raw 960-byte mono PCM).
@@ -406,12 +408,38 @@ async def test_relay_priority_usb_over_bluetooth_over_wireless_and_opus_on_bluet
     ble_audio = [payload for label, track, _, _, _, payload in sent if label == "ble" and track == WIFE]
     assert len(ble_audio) == 1 and len(ble_audio[0]) < 200
 
-    # Disabling relay_bluetooth falls back to wireless.
+    # Disabling relay_bluetooth stops choosing bluetooth.
     settings["relay_bluetooth"] = False
-    assert relay._choose(now) is wifi
+    assert relay._choose(now) is None
     relay.forget(device)
     assert "ble" in closed
     await relay._switch(None)
+
+
+def test_bt_pan_status_and_toggle_verification():
+    state = {"ignore": "Disabled"}
+
+    def fake_runner(script: str) -> str:
+        if "ConvertTo-Json" in script:
+            return ('[{"index":13,"alias":"BT","family":"IPv4","ignore":"' + state["ignore"]
+                    + '","state":"Connected"},'
+                    '{"index":13,"alias":"BT","family":"IPv6","ignore":"' + state["ignore"]
+                    + '","state":"Connected"}]')
+        if "$mode = 'Enabled'" in script:
+            state["ignore"] = "Enabled"
+        elif "$mode = 'Disabled'" in script:
+            state["ignore"] = "Disabled"
+        return ""
+
+    assert bt_pan.status(runner=fake_runner) == bt_pan.PanStatus(True, False, True, 1)
+    ok, st = bt_pan.set_protected(True, runner=fake_runner, admin_check=lambda: True)
+    assert ok and st.protected
+    # User cancels UAC elevation when not admin: returns False and leaves real state intact.
+    ok, st = bt_pan.set_protected(False, runner=fake_runner, admin_check=lambda: False,
+                                  elevated_runner=lambda _path: False)
+    assert not ok and st.protected
+    ok, st = bt_pan.set_protected(False, runner=fake_runner, admin_check=lambda: True)
+    assert ok and not st.protected
 
 
 @pytest.mark.asyncio

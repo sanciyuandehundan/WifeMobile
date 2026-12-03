@@ -209,7 +209,7 @@ private struct ComputerAudioView: View {
                             .tint(P.accent).disabled(wife.inCall || !wife.paired)
                         Row(label: "电脑连接", value: wife.connectionStatus)
                         Text(relay.activity ?? relay.status).font(.footnote).foregroundStyle(P.muted)
-                        Text("电脑上选好要转发的播放设备。支持 USB、蓝牙直连和无线，插线优先，拔线后自动切换。")
+                        Text("电脑上选好要转发的播放设备。支持 USB、局域网/蓝牙热点无线和低功耗蓝牙，优先走插线与高速无线。")
                             .font(.footnote).foregroundStyle(P.muted)
                     }
                     Card {

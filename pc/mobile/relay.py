@@ -19,7 +19,7 @@ from .relay_wire import (BED, BLE_MEDIA_20MS_SIZE, CONTROL, HEADER, MEDIA, MESSA
                          BLE, Opus, USB, fields, metadata, record)
 
 logger = logging.getLogger("mobile.relay")
-PRIORITIES = {"usb": 2, "bluetooth": 1, "wireless": 0}
+PRIORITIES = {"usb": 2, "wireless": 1, "bluetooth": 0}
 
 
 class Wireless:

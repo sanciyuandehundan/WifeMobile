@@ -1,14 +1,16 @@
 """The pairing window: a one-time code, the paired phones, and how the phone finds this computer when he is out."""
 from __future__ import annotations
 
+import threading
 import time
 
 import segno
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QButtonGroup, QLabel, QComboBox, QPushButton, QRadioButton, QVBoxLayout, QWidget
 from wife_addon.style import AddonWindow, control_row, label, section, toggle_row
 
+from . import bt_pan
 from .link import PAIRING_SECONDS
 from .relay_capture import endpoints
 
@@ -36,10 +38,14 @@ def qr_pixmap(text: str, size: int = 280) -> QPixmap:
 
 
 class Window(AddonWindow):
+    _pan_updated = Signal(bool, bool, bool, bool)
+
     def __init__(self, bridge) -> None:
         super().__init__("手机", "用手机当她的耳机和麦克风；不在电脑旁也能和她说话。", mark="机")
         self.bridge = bridge
         self._until = 0.0
+        self._pan_busy = False
+        self._pan_updated.connect(self._apply_pan_result)
 
         rows = section("配对新手机", self.body)
         self.show_code = QPushButton("显示配对码")
@@ -69,6 +75,12 @@ class Window(AddonWindow):
         bluetooth = toggle_row(relay, "允许蓝牙连接与音频中转", "自动用蓝牙连接配对过的 iPhone，可以聊天，也可以中转电脑音频。",
                                bool(bridge.store.settings.get("relay_bluetooth", True)))
         bluetooth.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_bluetooth=on)))
+        self.pan_guard = toggle_row(
+            relay, "防止蓝牙热点走手机流量",
+            "连 iPhone 蓝牙个人热点走高速中转时，忽略蓝牙默认网关，只直连手机不走外网；需要用手机流量上网时关闭即可（切换需管理员确认）。",
+            False,
+        )
+        self.pan_guard.toggled.connect(self._toggle_pan_guard)
         remote = toggle_row(relay, "允许公网 IPv6 中转", "关闭时只通过 USB、蓝牙或本地网络发送电脑音频。",
                             bool(bridge.store.settings.get("relay_remote")))
         remote.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_remote=on)))
@@ -93,14 +105,53 @@ class Window(AddonWindow):
         self._ticker = QTimer(self, interval=1000, timeout=self._tick)
         bridge.paired.connect(self._paired)
         bridge.changed.connect(self.refresh)
+        self._sync_pan_guard()
         self.refresh()
 
     def present(self) -> None:
         self._endpoints()
+        self._sync_pan_guard()
         self.refresh()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _sync_pan_guard(self) -> None:
+        if self._pan_busy:
+            return
+        st = bt_pan.status()
+        self.pan_guard.blockSignals(True)
+        self.pan_guard.setEnabled(st.available)
+        self.pan_guard.setChecked(st.available and st.protected)
+        self.pan_guard.blockSignals(False)
+
+    def _toggle_pan_guard(self, on: bool) -> None:
+        if self._pan_busy:
+            return
+        self._pan_busy = True
+        self.pan_guard.setEnabled(False)
+        self.status.setText("正在修改蓝牙个人区域网默认路由，请在系统提示里确认…")
+
+        def worker() -> None:
+            ok, st = bt_pan.set_protected(on)
+            self._pan_updated.emit(on, ok, st.available, st.protected)
+
+        threading.Thread(target=worker, name="bt-pan", daemon=True).start()
+
+    def _apply_pan_result(self, wanted: bool, ok: bool, available: bool, protected: bool) -> None:
+        self._pan_busy = False
+        self.pan_guard.blockSignals(True)
+        self.pan_guard.setEnabled(available)
+        self.pan_guard.setChecked(available and protected)
+        self.pan_guard.blockSignals(False)
+        if not available:
+            self.status.setText("这台电脑没有检测到蓝牙个人区域网适配器。")
+        elif ok and wanted:
+            self.status.setText("已开启防偷流量：连上蓝牙热点后仅直连手机，不走外网。")
+        elif ok:
+            self.status.setText("已关闭防偷流量：允许电脑通过蓝牙热点上网。")
+        else:
+            self.status.setText("没能修改蓝牙热点路由（可能取消了管理员确认），状态未改变。")
 
     def _endpoints(self):
         self.endpoint.blockSignals(True)
