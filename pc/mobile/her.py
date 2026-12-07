@@ -25,7 +25,7 @@ logger = logging.getLogger("mobile.her")
 
 ADDON_ID = "wife-mobile"
 ASR_URL = "ws://127.0.0.1:9881/v1/mic/remote?name=%E6%89%8B%E6%9C%BA"     # name=手机
-TOPICS = ["reply.delta", "reply.final", "reply.cancel", "presence", "share", "message"]
+TOPICS = ["reply.delta", "reply.final", "reply.cancel", "presence", "share", "message", "mobile.haptic"]
 TURN_SECONDS = 130
 # what she is told about where he is, in her input's 【附属应用】 (WifeBody add-on API "context")
 ON_PHONE = {"他在哪": "在用手机和她说话"}
@@ -268,6 +268,12 @@ class Her:
             asyncio.create_task(self._sleep(phone, on=bool(message.get("on"))))
         elif kind == "enroll":
             asyncio.create_task(self._enroll(phone, message))
+        elif kind == "camera_frame":
+            asyncio.create_task(self._camera_frame(phone, message))
+        elif kind == "touch":
+            asyncio.create_task(self._touch(phone, message))
+        elif kind == "biometrics":
+            asyncio.create_task(self._biometrics(phone, message))
 
     async def _talk(self, phone: Phone) -> None:
         """His items one after another, the way he sent them. One she can't take now (Wife asleep or busy) stays on
@@ -457,6 +463,60 @@ class Her:
         except Exception as exc:
             phone.send({"type": "voiceprint", "count": self.voiceprints, "error": str(exc)[:200]})
 
+    async def _camera_frame(self, phone: Phone, message: dict) -> None:
+        if self.client is None or not isinstance(message.get("jpeg"), str):
+            return
+        try:
+            jpeg = unb64(message["jpeg"])
+            if not jpeg:
+                return
+            ts = int(message["ts"]) if message.get("ts") is not None else now_ms()
+            body = {
+                "session": phone.device.dev.hex(),
+                "ts": ts,
+                "trigger": str(message.get("trigger") or "periodic"),
+                "facing": str(message.get("facing") or "front"),
+            }
+            await asyncio.to_thread(self.client.request, "mobile.camera", body, upload=jpeg, timeout=15)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("手机摄像头抽帧没能送达：%s", exc)
+
+    async def _touch(self, phone: Phone, message: dict) -> None:
+        if self.client is None:
+            return
+        gesture = str(message.get("gesture") or "").strip()
+        if not gesture:
+            return
+        try:
+            body = {
+                "session": phone.device.dev.hex(),
+                "gesture": gesture,
+                "intensity": float(message.get("intensity", 1.0)),
+                "duration_ms": int(message.get("duration_ms", 0)),
+            }
+            await asyncio.to_thread(self.client.request, "mobile.touch", body, timeout=5)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("手机触觉事件没能送达：%s", exc)
+
+    async def _biometrics(self, phone: Phone, message: dict) -> None:
+        if self.client is None or message.get("bpm") is None:
+            return
+        try:
+            bpm = float(message["bpm"])
+            body = {
+                "session": phone.device.dev.hex(),
+                "source": str(message.get("source") or "healthkit"),
+                "bpm": bpm,
+                "baseline_bpm": float(message.get("baseline_bpm", bpm)),
+                "delta_bpm": float(message.get("delta_bpm", 0.0)),
+                "trend": str(message.get("trend") or "steady"),
+                "quality": str(message.get("quality") or "good"),
+                "ts_ms": int(message["ts_ms"]) if message.get("ts_ms") is not None else now_ms(),
+            }
+            await asyncio.to_thread(self.client.request, "mobile.biometrics", body, timeout=5)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("手机心率数据没能送达：%s", exc)
+
     # ── a call: the phone is his microphone and her speaker ──
     def _start_call(self, phone: Phone, near: bool) -> None:
         call = self.call = Call(phone, near, VoiceOut(phone.session.audio, self._played, channels=2 if phone.sleep else 1))
@@ -557,6 +617,7 @@ class Her:
         client.on("presence", lambda b: later(self._presence, bool(b.get("away"))))
         client.on("share", lambda b: later(self._share, b))
         client.on("message", lambda b: later(self._written, b))
+        client.on("mobile.haptic", lambda b: later(self._haptic, b))
         health = client.health()
         self.sleep_supported = bool(health.get("mobile_sleep"))
         try:
@@ -655,6 +716,23 @@ class Her:
         if phones and body.get("url"):
             self._keep({"type": "her", "id": item_id(), "t": now_ms(), "text": f"《{body.get('title', '')}》",
                         "link": str(body["url"])}, phones)
+
+    def _haptic(self, body: dict) -> None:
+        """Haptic feedback from Wife (mobile.haptic) forwarded to the targeted or connected phones."""
+        pattern = str(body.get("pattern") or "").strip()
+        if not pattern:
+            return
+        message: dict = {"type": "haptic", "pattern": pattern}
+        for key in ("intensity", "sharpness", "bpm", "duration_ms", "turn_id"):
+            if key in body and body[key] is not None:
+                message[key] = body[key]
+        target = body.get("session")
+        if target:
+            phone = next((p for p in self.phones.values() if p.device.dev.hex() == target and p.connected), None)
+            if phone is not None:
+                phone.send(message)
+            return
+        self._tell_all(message)
 
     def _audio_start(self, body: dict) -> None:
         sid, rate, channels = body["stream_id"], int(body.get("sample_rate", 32000)), int(body.get("channels", 1))

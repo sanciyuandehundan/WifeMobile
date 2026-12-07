@@ -59,6 +59,25 @@ final class Wife: ObservableObject {
         didSet {
             UserDefaults.standard.set(stayConnected, forKey: "stayConnected")
             if !front { background() }
+            updateSensors()
+        }
+    }
+    @Published var cameraEnabled = UserDefaults.standard.bool(forKey: "cameraEnabled") {
+        didSet {
+            UserDefaults.standard.set(cameraEnabled, forKey: "cameraEnabled")
+            updateSensors()
+        }
+    }
+    @Published var hapticsEnabled = UserDefaults.standard.object(forKey: "hapticsEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(hapticsEnabled, forKey: "hapticsEnabled")
+            if !hapticsEnabled { hapticEngine.stop() }
+        }
+    }
+    @Published var heartRateEnabled = UserDefaults.standard.bool(forKey: "heartRateEnabled") {
+        didSet {
+            UserDefaults.standard.set(heartRateEnabled, forKey: "heartRateEnabled")
+            updateSensors()
         }
     }
     @Published var voiceprints = 0
@@ -85,6 +104,10 @@ final class Wife: ObservableObject {
         return ble
     }()
     private let phoneAudio = PhoneAudio.shared
+    private let cameraSampler = CameraSampler()
+    private let hapticEngine = HapticEngine()
+    private let touchSensor = TouchSensor()
+    private let heartRateMonitor = HeartRateMonitor()
     lazy var link: WifeLink.Link = {                 // SwiftUI has a Link of its own
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -117,6 +140,7 @@ final class Wife: ObservableObject {
             self.bedtime?.pausePlayback()
             return (.record, { [weak self] in self?.bedtime?.resumePlayback() })
         }
+        initSensors()
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
                                                 queue: .main) { [weak self] change in
             guard let self, self.bedtime != nil,
@@ -208,6 +232,7 @@ final class Wife: ObservableObject {
         phoneAudio.stay(false)
         refresh()
         updateBluetooth()
+        updateSensors()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         guard paired else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -229,6 +254,7 @@ final class Wife: ObservableObject {
         autoVoiceQueue.removeAll()
         scheduleFetch()
         updateBluetooth()
+        updateSensors()
         guard !inCall else { return }
         guard paired, stayConnected || computerAudio.enabled || bedtime != nil else {
             phoneAudio.stay(false)
@@ -470,6 +496,14 @@ final class Wife: ObservableObject {
         case "card":
             rememberRole(message, card: true)
             if awake == true { resend() }
+        case "haptic":
+            guard hapticsEnabled else { return }
+            let pattern = message["pattern"] as? String ?? ""
+            let intensity = (message["intensity"] as? NSNumber)?.floatValue ?? 0.6
+            let sharpness = (message["sharpness"] as? NSNumber)?.floatValue ?? 0.35
+            let bpm = (message["bpm"] as? NSNumber)?.doubleValue
+            let durationMs = (message["duration_ms"] as? NSNumber)?.intValue
+            hapticEngine.play(pattern: pattern, intensity: intensity, sharpness: sharpness, bpm: bpm, durationMs: durationMs)
         default:
             break
         }
@@ -543,12 +577,53 @@ final class Wife: ObservableObject {
     func type(_ text: String) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
+        if cameraEnabled { cameraSampler.captureNow(trigger: "speech") }
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .text, text: words, pending: true))
     }
 
     func sendVoice(_ recording: Data, ms: Int) {
+        if cameraEnabled { cameraSampler.captureNow(trigger: "speech") }
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .voice, text: "", ms: ms, pending: true),
              voice: recording)
+    }
+
+    func sendTouch(_ gesture: String, intensity: Double = 0.7, durationMs: Int = 0) {
+        touchSensor.reportGesture(gesture, intensity: intensity, durationMs: durationMs)
+    }
+
+    private func initSensors() {
+        cameraSampler.onFrame = { [weak self] jpeg, trigger, facing, ts in
+            guard let self, self.connected, self.cameraEnabled else { return }
+            self.send(["type": "camera_frame", "ts": ts, "trigger": trigger, "facing": facing, "jpeg": Crypto.b64(jpeg)])
+        }
+        touchSensor.onTouch = { [weak self] gesture, intensity, durationMs in
+            guard let self, self.connected else { return }
+            self.send(["type": "touch", "gesture": gesture, "intensity": intensity, "duration_ms": durationMs])
+        }
+        heartRateMonitor.onReading = { [weak self] reading in
+            guard let self, self.connected, self.heartRateEnabled else { return }
+            self.send([
+                "type": "biometrics",
+                "source": reading.source,
+                "bpm": reading.bpm,
+                "baseline_bpm": reading.baselineBpm,
+                "delta_bpm": reading.deltaBpm,
+                "trend": reading.trend,
+                "quality": reading.quality,
+                "ts_ms": reading.tsMs,
+            ])
+        }
+    }
+
+    private func updateSensors() {
+        let activeUI = front || inCall
+        touchSensor.setActive(paired && activeUI)
+        cameraSampler.setActive(paired && cameraEnabled && activeUI) { [weak self] in
+            self?.cameraEnabled = false
+            self?.note = "没有相机权限：在 iPhone 的设置里给 Wife 打开相机"
+        }
+        let keepHeartRate = paired && heartRateEnabled && (activeUI || stayConnected || sleeping || computerAudio.enabled)
+        heartRateMonitor.setActive(keepHeartRate)
     }
 
     /// A photo, its longest side made at most 1600 pixels (protocol.md).
@@ -651,16 +726,18 @@ final class Wife: ObservableObject {
         }
         sleeping = true
         note = ""
+        updateSensors()
     }
 
     private func stopBedtime() {
         sleeping = false
-        guard let audio = bedtime else { return }
+        guard let audio = bedtime else { updateSensors(); return }
         bedtime = nil
         audio.stop()
         if !front && paired {
             if stayConnected { phoneAudio.stay(true) } else { session?.hangUp() }
         }
+        updateSensors()
     }
 
     func recordingBedtime(_ on: Bool) {
@@ -703,6 +780,8 @@ final class Wife: ObservableObject {
                 }
                 self.voice = voice
                 self.inCall = true
+                self.updateSensors()
+                if self.cameraEnabled { self.cameraSampler.captureNow(trigger: "speech") }
                 session.message(["type": "call", "on": true, "near": self.near])
             }
         }
@@ -716,6 +795,7 @@ final class Wife: ObservableObject {
         voice = nil
         inCall = false
         sleeping = false
+        updateSensors()
         if !front, let session {
             if stayConnected {
                 phoneAudio.stay(true)
@@ -742,6 +822,7 @@ final class Wife: ObservableObject {
         }
         computerAudio.setEnabled(on)
         updateBluetooth()
+        updateSensors()
         if on && session == nil { connect() }
     }
 
@@ -777,6 +858,7 @@ final class Wife: ObservableObject {
                     self.connect()
                 }
                 self.updateBluetooth()
+                self.updateSensors()
             }
         }
     }

@@ -45,6 +45,33 @@ struct SettingsView: View {
                         .tint(P.accent)
                     }
                     Card {
+                        Heading("感官与互动")
+                        Toggle(isOn: $wife.cameraEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("摄像头抽帧").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("仅在前台或通话时低频抽帧给她看，画面只在内存里直传，不保存到手机。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
+                        Toggle(isOn: $wife.hapticsEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("细腻触觉震动").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("让她能通过轻抚、心跳或轻拍的震动回应你。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
+                        Toggle(isOn: $wife.heartRateEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("耳机心率").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("通过 HealthKit 读取 AirPods Pro 3 或蓝牙心率设备；结束时自动丢弃会话，不写入健身记录。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
+                    }
+                    Card {
                         Heading("电脑")
                         Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
                         Row(label: "现在", value: wife.connectionStatus)

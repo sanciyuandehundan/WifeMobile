@@ -109,7 +109,11 @@
 | 手机→电脑 | `{"type":"call","on":true,"near"}` 开始通话；`{"type":"call","on":false}` 结束。`near=false` 时电脑给她的输入里多一行“他不在电脑前，在外面用手机和她说话” |
 | 手机→电脑 | `{"type":"sleep","on":true}` 开始哄睡，`on:false` 停下；和对她说哄睡或停下使用同一套状态 |
 | 手机→电脑 | `{"type":"enroll","opus"}` 一段录声纹的话；`{"type":"enroll","clear":true}` 清掉手机声纹 |
+| 手机→电脑 | `{"type":"camera_frame","ts","trigger","facing","jpeg"}` 开启摄像头抽帧后，仅在前台或通话时于说话触发或每 25 s 抓一帧短边 512 px 的 JPEG（b64，纯内存不落盘），电脑以二进制上传 `mobile.camera` 转发给宿主；默认关闭 |
+| 手机→电脑 | `{"type":"touch","gesture","intensity","duration_ms"}` 手机触觉事件（`near_ear`、`put_down`、`double_tap`、`pet`、`hold`），电脑以 `mobile.touch` 转发给宿主 |
+| 手机→电脑 | `{"type":"biometrics","source","bpm","baseline_bpm","delta_bpm","trend","quality","ts_ms"}` 耳机心率（AirPods Pro 3 经 HealthKit 轻量 `.mindAndBody` 会话唤醒并在结束时 `discardWorkout()`，附标准 BLE `0x180D` 回退；15 s 或变化 ≥8 bpm 上报），电脑以 `mobile.biometrics` 转发给宿主；默认关闭 |
 | 两边 | `{"type":"got","ids":[…]}` 收到并存下了这些条 |
+| 电脑→手机 | `{"type":"haptic","pattern","intensity","sharpness","bpm","duration_ms","turn_id"}` 宿主 `mobile.haptic` 下发的细腻触觉波形（`heartbeat`、`caress`、`kiss_tap`、`rhythm`、`nudge`、`stop`），由手机 CoreHaptics 合成播放，关闭震动开关时忽略 |
 | 电脑→手机 | `{"type":"her","id","t","text","ms","opus","link","relay_stream","her","character"}` 她的一条话；没有声音时只有 `text`。同一个 `id` 再来一次是补上她的声音。`link`：她自己刷B站看到、想给他看的视频，`text` 是标题，点开就是这个链接。可选的 `relay_stream` 仅发给收到该实时语音流的手机；手机发现这条流已播过或正在播，就不再自动播放气泡 |
 | 电脑→手机 | `{"type":"heard","id","text","ok"}` 他那段语音听成了什么；`ok=false`：声纹对不上，她没当成他说的 |
 | 电脑→手机 | `{"type":"reply","turn","text","final"}` 她正在说的话，一个字一个字地出来，只给界面看、不存；说完会另有一条 `her`。`{"type":"cancel","turn"}` 她这句被打断了 |

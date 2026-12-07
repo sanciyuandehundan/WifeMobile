@@ -13,9 +13,18 @@ struct CallView: View {
         VStack(spacing: 14) {
             Spacer().frame(height: 36)
             Avatar(name: wife.her, image: wife.avatar, size: 112)
+                .onLongPressGesture(minimumDuration: 0.45) {
+                    wife.sendTouch("pet", intensity: 0.7, durationMs: 500)
+                }
             Text(wife.her).font(.system(size: 26, weight: .bold)).foregroundStyle(P.text)
-            TimelineView(.periodic(from: since, by: 1)) { context in
-                Text(status(context.date)).font(.system(size: 14)).foregroundStyle(P.muted)
+            HStack(spacing: 6) {
+                if wife.cameraEnabled {
+                    Circle().fill(P.accent.opacity(0.85)).frame(width: 7, height: 7)
+                        .accessibilityLabel("摄像头抽帧已开启")
+                }
+                TimelineView(.periodic(from: since, by: 1)) { context in
+                    Text(status(context.date)).font(.system(size: 14)).foregroundStyle(P.muted)
+                }
             }
             Text(said).font(.system(size: 16)).foregroundStyle(P.text).multilineTextAlignment(.center).lineLimit(5)
                 .padding(.horizontal, 32).frame(minHeight: 100)

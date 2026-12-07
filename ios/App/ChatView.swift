@@ -56,6 +56,9 @@ struct ChatView: View {
     var header: some View {
         HStack(spacing: 12) {
             Avatar(name: wife.her, image: wife.avatar)
+                .onLongPressGesture(minimumDuration: 0.45) {
+                    wife.sendTouch("pet", intensity: 0.7, durationMs: 500)
+                }
             VStack(alignment: .leading, spacing: 1) {
                 Text(wife.her).font(.system(size: 17, weight: .bold)).foregroundStyle(P.text)
                 Label(status, systemImage: wife.sleeping ? "moon.fill" : "circle.fill")

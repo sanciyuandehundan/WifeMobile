@@ -27,12 +27,14 @@ def clip(seconds: float = 0.5, rate: int = 32000) -> bytes:
 
 class Wife:
     def __init__(self) -> None:
-        self.asked, self.subscribed, self.master = [], [], True
+        self.asked, self.uploads, self.subscribed, self.master = [], [], [], True
         self.sleeping = False
         self.heard = "我到家了"
 
     def request(self, method, body=None, *, upload=None, timeout=None):
         self.asked.append((method, body))
+        if upload is not None:
+            self.uploads.append((method, upload))
         if method == "input":
             return {"accepted": True, "reply": "欢迎回来", "emotion": "happy"}
         if method == "stt":
@@ -41,6 +43,8 @@ class Wife:
             before = self.sleeping
             self.sleeping = body.get("on", body.get("text") == "哄我睡")
             return {"active": self.sleeping, "was_active": before, "enabled": True}
+        if method in ("mobile.camera", "mobile.touch", "mobile.biometrics"):
+            return {"ok": True}
         if method == "tts":
             return NS(data=clip())
         if method == "see":
@@ -368,3 +372,94 @@ async def test_after_a_restart_what_she_writes_waits_for_a_phone_not_yet_connect
     her.client, her.awake = Wife(), True
     her._written({"text": "你到家了没呀"})
     assert [m["text"] for m in her.phones[phone.dev].outbox.waiting()] == ["你到家了没呀"]
+
+
+async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
+    phone, link = Device(b"sense001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+
+    raw_jpeg = b"\xff\xd8\xff\xe0fake-jpeg-bytes\xff\xd9"
+    from mobile.crypto import b64
+    link.on_message({
+        "type": "camera_frame",
+        "ts": 1733580000123,
+        "trigger": "speech",
+        "facing": "front",
+        "jpeg": b64(raw_jpeg),
+    })
+    link.on_message({
+        "type": "touch",
+        "gesture": "pet",
+        "intensity": 0.7,
+        "duration_ms": 500,
+    })
+    link.on_message({
+        "type": "biometrics",
+        "source": "airpods_healthkit",
+        "bpm": 78.5,
+        "baseline_bpm": 70.0,
+        "delta_bpm": 8.5,
+        "trend": "rising",
+        "quality": "good",
+        "ts_ms": 1733580001234,
+    })
+    await settle()
+
+    assert ("mobile.camera", {
+        "session": phone.dev.hex(),
+        "ts": 1733580000123,
+        "trigger": "speech",
+        "facing": "front",
+    }) in her.client.asked
+    assert ("mobile.camera", raw_jpeg) in her.client.uploads
+    assert ("mobile.touch", {
+        "session": phone.dev.hex(),
+        "gesture": "pet",
+        "intensity": 0.7,
+        "duration_ms": 500,
+    }) in her.client.asked
+    assert ("mobile.biometrics", {
+        "session": phone.dev.hex(),
+        "source": "airpods_healthkit",
+        "bpm": 78.5,
+        "baseline_bpm": 70.0,
+        "delta_bpm": 8.5,
+        "trend": "rising",
+        "quality": "good",
+        "ts_ms": 1733580001234,
+    }) in her.client.asked
+
+
+async def test_mobile_haptic_downlink_forwards_to_targeted_or_all_connected_phones(her):
+    first, second = Device(b"haptic01", "iPhone", b"k" * 32, 0), Device(b"haptic02", "另一台", b"k" * 32, 0)
+    link1, link2 = session(), session()
+    her.connected(link1, first)
+    her.connected(link2, second)
+
+    assert "mobile.haptic" in her._subscription()["topics"]
+
+    her._haptic({
+        "pattern": "heartbeat",
+        "intensity": 0.65,
+        "sharpness": 0.2,
+        "bpm": 84,
+        "duration_ms": 2400,
+        "turn_id": 42,
+    })
+    expected = {
+        "type": "haptic",
+        "pattern": "heartbeat",
+        "intensity": 0.65,
+        "sharpness": 0.2,
+        "bpm": 84,
+        "duration_ms": 2400,
+        "turn_id": 42,
+    }
+    assert link1.sent[-1] == expected and link2.sent[-1] == expected
+
+    her._haptic({"pattern": "caress", "intensity": 0.5, "duration_ms": 1800, "session": first.dev.hex()})
+    assert link1.sent[-1] == {"type": "haptic", "pattern": "caress", "intensity": 0.5, "duration_ms": 1800}
+    assert link2.sent[-1] == expected
+
+    her._haptic({"pattern": ""})
+    assert link1.sent[-1]["pattern"] == "caress"

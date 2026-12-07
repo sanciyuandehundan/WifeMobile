@@ -33,10 +33,16 @@ targets:
         UIBackgroundModes: [audio, fetch, bluetooth-peripheral]
         BGTaskSchedulerPermittedIdentifiers: [io.wife.mobile.fetch]
         NSMicrophoneUsageDescription: 打电话和发语音时用，你的声音传给电脑上的她。
-        NSCameraUsageDescription: 扫电脑上的配对码，拍照片发给她。
+        NSCameraUsageDescription: 扫电脑上的配对码、拍照片，以及在开启时让她看看眼前的画面。
         NSLocalNetworkUsageDescription: 在家时直接连电脑上的她。
         NSBluetoothAlwaysUsageDescription: 用蓝牙直连配对的电脑，收发聊天消息和中转声音。
-        NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里。
+        NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里，以及识别轻敲手机。
+        NSHealthShareUsageDescription: 读取 AirPods 或心率设备的心率，让她察觉你的状态变化。
+        NSHealthUpdateUsageDescription: 唤醒 AirPods 光学心率传感器需要短暂启用体能训练会话，结束时自动丢弃，不写入健身记录。
+    entitlements:
+      path: App/Wife.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.wife.mobile
