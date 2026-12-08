@@ -115,63 +115,18 @@ class ReplyParser {
     }
 }
 
-/** Her brain on the phone: the computer's model and chat LoRA, copied into ``folder``. */
+/** 手机端仅负责远程连接与音频中转，永久禁用手机本地加载/运行 GGUF 大模型（保留 Prompt/ReplyParser 供跨端向量校验）。 */
 class Offline(val folder: File, private val keep: Keep) {
-    @Volatile private var handle = 0L
-    val awake: Boolean get() = handle != 0L
+    val awake: Boolean get() = false
 
-    fun files(): Pair<File?, File?> {
-        val gguf = folder.listFiles { file -> file.name.endsWith(".gguf") }.orEmpty().toList()
-        val lora = gguf.firstOrNull { it.name == "wife-chat.gguf" }
-        val models = gguf.filter { it != lora && !it.name.startsWith("wife-") }
-        return (models.firstOrNull { "00001-of-" in it.name } ?: models.maxByOrNull { it.length() }) to lora
-    }
+    fun files(): Pair<File?, File?> = null to null
 
     fun card(): JSONObject? = keep.load().optJSONObject("card")
 
-    /** Wakes her brain up; returns how it went, in his words. Takes a while: run off the main thread. */
     @Synchronized
-    fun load(): String {
-        if (handle != 0L) return "手机上的她醒着"
-        val (base, lora) = files()
-        base ?: return "手机里还没有她的大脑：把电脑上的模型文件放进 ${folder.path}"
-        val started = System.currentTimeMillis()
-        val loaded = Llama.load(base.path, 8192, maxOf(2, Runtime.getRuntime().availableProcessors() - 2))
-        if (loaded == 0L) return "她的大脑没能加载（手机内存可能不够）"
-        if (lora != null && !Llama.adapter(loaded, lora.path)) {
-            Llama.free(loaded)
-            return "她的说话 LoRA 没能加载"
-        }
-        handle = loaded
-        val warm = card()?.let { "，先读了一遍她的资料（" + Llama.prefill(handle, Prompt.stable(it)) + "）" } ?: ""
-        return "手机上的她醒了，用了 ${(System.currentTimeMillis() - started) / 1000} 秒$warm" +
-            if (lora == null) "。没找到 wife-chat.gguf，用的是没训练过的底模" else ""
-    }
+    fun load(): String = "手机端仅做远程连接与音频中转，不在手机本地运行模型"
 
-    /** Her answer to ``text``; ``onText`` gets what she has said so far. Returns (reply, how long it took). */
     @Synchronized
-    fun answer(text: String, character: String, card: JSONObject, onText: (String) -> Unit): Pair<String, String> {
-        if (handle == 0L) return "" to "手机上的她还没醒"
-        val talk = talk(character)
-        val id = (talk.maxOfOrNull { it.id } ?: 0) + 1
-        val now = System.currentTimeMillis()
-        val parser = ReplyParser()
-        val stats = Llama.generate(handle, Prompt.build(card, talk, text, id, ZonedDateTime.now(ZoneId.systemDefault())), 200) {
-            parser.feed(String(it))
-            onText(parser.text)
-            !parser.done
-        }
-        val reply = parser.text.trim()
-        keep.update { saved ->
-            val kept = (talk + Said(true, text, now, id) + Said(false, reply, System.currentTimeMillis(), 0)).takeLast(24)
-            saved.put("talk:$character", JSONArray(kept.map { JSONObject().put("his", it.his).put("text", it.text).put("at", it.at).put("id", it.id) }))
-        }
-        return reply to stats
-    }
-
-    private fun talk(character: String): List<Said> {
-        val saved = keep.load().optJSONArray("talk:$character") ?: return emptyList()
-        return (0 until saved.length()).map { saved.getJSONObject(it) }
-            .map { Said(it.getBoolean("his"), it.getString("text"), it.getLong("at"), it.optInt("id")) }
-    }
+    fun answer(text: String, character: String, card: JSONObject, onText: (String) -> Unit): Pair<String, String> =
+        "" to "手机端不在本地运行模型，请连接电脑上的她"
 }

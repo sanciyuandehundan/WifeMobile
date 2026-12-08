@@ -9,6 +9,8 @@ final class HeadPose {
     enum Profile: String, CaseIterable { case desk = "桌前", bed = "床上" }
 
     var onMotionSample: ((CMDeviceMotion) -> Void)?
+    /// 路线 2（ARKit 6DoF 房间世界锚点）可插拔提供者；默认 nil，保持路线 1（AirPods Pro 3 耳机陀螺仪 + iPhone 地磁）零相机开销运行。
+    var route2Provider: SpatialWorldAnchorProvider?
 
     private let motion = CMHeadphoneMotionManager()
     private let phoneMotion = CMMotionManager()
@@ -23,12 +25,14 @@ final class HeadPose {
     private var gestureMonitoring = false
     private var gestureTimer: DispatchSourceTimer?
     private(set) var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    private(set) var listenerPosition = SIMD3<Float>.zero
     private(set) var tracking = false
     private(set) var compassReady = false
     var profile: Profile = .desk { didSet { load() } }
     private var anchor = WorldAnchor()
 
-    var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil }
+    var activeRoute: Int { route2Provider?.isTracking6DoF == true ? 2 : 1 }
+    var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil || route2Provider?.hasPersistedRoomAnchor == true }
 
     init() { load() }
 
@@ -37,6 +41,7 @@ final class HeadPose {
     private func load() {
         let saved = UserDefaults.standard.object(forKey: compassKey) as? NSNumber
         anchor = WorldAnchor(roomWorldYaw: saved?.floatValue)
+        listenerPosition = .zero
         if saved != nil { requestCompassWindow(seconds: 4) }
     }
 
@@ -84,9 +89,10 @@ final class HeadPose {
         now - phoneYawAt < 3 ? phoneYaw : nil
     }
 
-    /// Anchors the current facing direction as the real room's forward axis (persists magnetic-north reference).
+    /// 锚定当前朝向与位置为真实房间正前方原点（路线 2 已挂载且追踪中时同步捕获 6DoF 房间原点，同时保留路线 1 地磁基准兜底）。
     func calibrate() -> Bool {
-        guard tracking, let reading else { return false }
+        let route2Captured = route2Provider?.isTracking6DoF == true ? (route2Provider?.captureRoomOrigin() ?? false) : false
+        guard tracking, let reading else { return route2Captured }
         let now = ProcessInfo.processInfo.systemUptime
         requestCompassWindow(seconds: 3)
         samplePhoneCompass(now: now)
@@ -98,8 +104,11 @@ final class HeadPose {
         return true
     }
 
-    /// Re-aligns a drifted or reconnected headset to the anchored room using the phone's current magnetic heading.
+    /// 重新将耳机或设备对齐回已锚定的现实房间（优先尝试路线 2 重定位，否则走路线 1 手机罗盘对齐）。
     func alignToRoom() -> Bool {
+        if let provider = route2Provider, provider.isTracking6DoF, provider.relocateToRoomOrigin() {
+            return true
+        }
         guard tracking, let reading else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         requestCompassWindow(seconds: 3)
@@ -108,7 +117,6 @@ final class HeadPose {
         return anchor.alignToRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
     }
 
-    /// Enables lightweight 10 Hz headphone motion polling for head gesture/posture detection when spatial audio relay is off.
     func setGestureMonitoring(_ on: Bool) {
         guard on != gestureMonitoring else { return }
         gestureMonitoring = on
@@ -157,12 +165,14 @@ final class HeadPose {
 
     func stop() {
         audioActive = false
+        route2Provider?.stopAnchorSession()
         stopPhoneCompass()
         received = -100
         phoneYaw = nil
         phoneYawAt = -100
         compassReady = false
         tracking = false
+        listenerPosition = .zero
         anchor.resetHeadOffset()
         if gestureMonitoring {
             startGestureTimer()
@@ -191,12 +201,20 @@ final class HeadPose {
             reading = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
             onMotionSample?(sample)
         }
-        tracking = motion.isDeviceMotionAvailable && now - received < 0.40
-        if !tracking && wasTracking {
+        let headsetTracking = motion.isDeviceMotionAvailable && now - received < 0.40
+        if !headsetTracking && wasTracking {
             anchor.resetHeadOffset()
         }
         let target: simd_quatf
-        if tracking, let reading {
+        let targetPos: SIMD3<Float>
+        if let provider = route2Provider, provider.isTracking6DoF,
+           let pose6 = provider.samplePose(headphoneAttitude: headsetTracking ? reading : nil) {
+            tracking = true
+            anchor.updatePosition(pose6.position)
+            target = pose6.orientation
+            targetPos = pose6.position
+        } else if headsetTracking, let reading {
+            tracking = true
             let headYaw = WorldAnchor.horizontalYaw(reading)
             if !anchor.hasHeadOffset {
                 if anchor.roomWorldYaw != nil && freshPhoneYaw(now: now) == nil && !phoneMotion.isDeviceMotionActive {
@@ -205,10 +223,15 @@ final class HeadPose {
                 anchor.seedIfNeeded(headYaw: headYaw, phoneWorldYaw: freshPhoneYaw(now: now))
             }
             target = anchor.orientation(head: reading)
+            targetPos = .zero
         } else {
+            tracking = false
             target = identity
+            targetPos = .zero
         }
         orientation = simd_slerp(orientation, target, 0.14)
+        listenerPosition = simd_mix(listenerPosition, targetPos, SIMD3<Float>(repeating: 0.18))
+        node.listenerPosition = AVAudio3DPoint(x: listenerPosition.x, y: listenerPosition.y, z: listenerPosition.z)
         let forward = orientation.act(SIMD3<Float>(0, 0, -1))
         let up = orientation.act(SIMD3<Float>(0, 1, 0))
         node.listenerVectorOrientation = AVAudio3DVectorOrientation(

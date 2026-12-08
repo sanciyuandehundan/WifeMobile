@@ -211,6 +211,9 @@ private struct ComputerAudioView: View {
                         Toggle("转到 AirPods", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
                             .tint(P.accent).disabled(wife.inCall || !wife.paired)
                         Row(label: "电脑连接", value: wife.connectionStatus)
+                        if let pan = wife.pcBtPanProtected {
+                            Row(label: "蓝牙热点防偷流", value: pan ? "已开启" : "未开启")
+                        }
                         Text(relay.activity ?? relay.status).font(.footnote).foregroundStyle(P.muted)
                         Text("电脑上选好要转发的播放设备。支持 USB、局域网/蓝牙热点无线和低功耗蓝牙，优先走插线与高速无线。")
                             .font(.footnote).foregroundStyle(P.muted)

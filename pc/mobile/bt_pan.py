@@ -1,4 +1,4 @@
-"""Windows Bluetooth PAN traffic guard: keep Bluetooth LAN reachable without letting Windows route Internet via phone."""
+"""Windows 蓝牙个人区域网（BT PAN）防偷跑手机流量守护：保留电脑与手机蓝牙直连，阻止系统将默认上网路由切到手机蜂窝热点。"""
 from __future__ import annotations
 
 import ctypes
@@ -12,40 +12,53 @@ from pathlib import Path
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 POWERSHELL = "powershell.exe"
 
-_QUERY_SCRIPT = r"""
+# 兼容中英文 Windows 蓝牙个人区域网网卡（PnP ID、接口描述与本地化名称）
+_ADAPTER_FILTER = (
+    "$_.PnPDeviceID -like 'BTH\\MS_BTHPAN*' -or "
+    "$_.InterfaceDescription -match 'Personal Area Network|个人区域网|Bluetooth PAN' -or "
+    "$_.Name -match '蓝牙网络连接|Bluetooth Network Connection'"
+)
+
+_QUERY_SCRIPT = rf"""
 $ErrorActionPreference = 'SilentlyContinue'
-$adapters = @(Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Personal Area Network' })
+$adapters = @(Get-NetAdapter | Where-Object {{ {_ADAPTER_FILTER} }})
 $rows = @()
-foreach ($a in $adapters) {
+foreach ($a in $adapters) {{
     $ifaces = @(Get-NetIPInterface -InterfaceIndex $a.ifIndex)
-    foreach ($i in $ifaces) {
-        $rows += [PSCustomObject]@{
+    foreach ($i in $ifaces) {{
+        $rows += [PSCustomObject]@{{
             index = [int]$a.ifIndex
             alias = [string]$a.Name
             family = [string]$i.AddressFamily
             ignore = [string]$i.IgnoreDefaultRoutes
+            router_discovery = [string]$i.RouterDiscovery
+            metric = [int]$i.InterfaceMetric
             state = [string]$i.ConnectionState
-        }
-    }
-}
+        }}
+    }}
+}}
 ConvertTo-Json -InputObject $rows -Compress
 """.strip()
 
-_APPLY_TEMPLATE = r"""
+_APPLY_TEMPLATE = rf"""
 $ErrorActionPreference = 'SilentlyContinue'
-$mode = '{mode}'
-$adapters = @(Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -match 'Personal Area Network' }})
-foreach ($a in $adapters) {{
+$mode = '{{mode}}'
+$adapters = @(Get-NetAdapter | Where-Object {{{{ {_ADAPTER_FILTER} }}}})
+foreach ($a in $adapters) {{{{
     $idx = [int]$a.ifIndex
-    Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -IgnoreDefaultRoutes $mode
-    Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -IgnoreDefaultRoutes $mode
-    if ($mode -eq 'Enabled') {{
+    if ($mode -eq 'Enabled') {{{{
+        Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -IgnoreDefaultRoutes Enabled -AutomaticMetric Disabled -InterfaceMetric 9999
+        Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -IgnoreDefaultRoutes Enabled -RouterDiscovery Disabled -AutomaticMetric Disabled -InterfaceMetric 9999
         Remove-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -Confirm:$false
         Remove-NetRoute -InterfaceIndex $idx -DestinationPrefix '::/0' -Confirm:$false
-    }} elseif ($a.Status -eq 'Up') {{
-        & ipconfig.exe /renew $a.Name | Out-Null
-    }}
-}}
+    }}}} else {{{{
+        Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -IgnoreDefaultRoutes Disabled -AutomaticMetric Enabled
+        Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -IgnoreDefaultRoutes Disabled -RouterDiscovery ControlledByDHCP -AutomaticMetric Enabled
+        if ($a.Status -eq 'Up') {{{{
+            & ipconfig.exe /renew $a.Name | Out-Null
+        }}}}
+    }}}}
+}}}}
 """.strip()
 
 
@@ -77,6 +90,17 @@ def _run_powershell(script: str, *, timeout: float = 8.0) -> str:
     return result.stdout.strip()
 
 
+def _row_protected(row: dict) -> bool:
+    if str(row.get("ignore", "")).lower() != "enabled":
+        return False
+    family = str(row.get("family", "")).lower()
+    rd = str(row.get("router_discovery", "")).strip().lower()
+    # IPv6 必须同时关闭 RouterDiscovery，防止 iPhone 周期性 ICMPv6 RA 重新注入 ::/0 默认路由
+    if family in ("ipv6", "23") and rd and rd != "disabled":
+        return False
+    return True
+
+
 def parse_status(raw_json: str) -> PanStatus:
     if not raw_json:
         return PanStatus(available=False, protected=False, connected=False, count=0)
@@ -85,13 +109,13 @@ def parse_status(raw_json: str) -> PanStatus:
     if not rows:
         return PanStatus(available=False, protected=False, connected=False, count=0)
     indexes = {row.get("index") for row in rows if row.get("index") is not None}
-    protected = all(str(row.get("ignore", "")).lower() == "enabled" for row in rows)
+    protected = all(_row_protected(row) for row in rows)
     connected = any(str(row.get("state", "")).lower() == "connected" for row in rows)
     return PanStatus(available=True, protected=protected, connected=connected, count=len(indexes))
 
 
 def status(*, runner=_run_powershell) -> PanStatus:
-    if os.name != "nt":
+    if os.name != "nt" and runner is _run_powershell:
         return PanStatus(available=False, protected=False, connected=False, count=0)
     try:
         return parse_status(runner(_QUERY_SCRIPT))
@@ -100,7 +124,7 @@ def status(*, runner=_run_powershell) -> PanStatus:
 
 
 def _run_elevated_file(script_path: Path, *, timeout_ms: int = 20000) -> bool:
-    """Launch PowerShell elevated via Windows UAC and wait for completion."""
+    """通过 Windows UAC 提权执行 PowerShell 脚本并等待完成。"""
     class SHELLEXECUTEINFOW(ctypes.Structure):
         _fields_ = [
             ("cbSize", ctypes.c_ulong),
@@ -145,9 +169,9 @@ def _run_elevated_file(script_path: Path, *, timeout_ms: int = 20000) -> bool:
 
 def set_protected(on: bool, *, runner=_run_powershell, elevated_runner=_run_elevated_file,
                   admin_check=is_admin) -> tuple[bool, PanStatus]:
-    """Enable or disable IgnoreDefaultRoutes on Windows Bluetooth PAN adapters.
+    """在 Windows 蓝牙个人区域网适配器上开启或关闭防默认路由偷跑流量保护。
 
-    Returns ``(ok, latest_status)`` where ``ok`` verifies the system state matches ``on``.
+    返回 ``(ok, latest_status)``，其中 ``ok`` 表示系统真实状态已与 ``on`` 一致。
     """
     current = status(runner=runner)
     if not current.available:
@@ -175,3 +199,12 @@ def set_protected(on: bool, *, runner=_run_powershell, elevated_runner=_run_elev
                 pass
     updated = status(runner=runner)
     return updated.available and updated.protected == on, updated
+
+
+def sync_preference(wanted: bool | None, *, runner=_run_powershell, admin_check=is_admin) -> PanStatus:
+    """后台静默巡检：当用户已保存开关偏好且当前具备管理员权限时，自动修复被驱动重置的路由保护，不重复弹 UAC。"""
+    current = status(runner=runner)
+    if wanted is None or not current.available or current.protected == wanted or not admin_check():
+        return current
+    _, updated = set_protected(wanted, runner=runner, admin_check=admin_check)
+    return updated

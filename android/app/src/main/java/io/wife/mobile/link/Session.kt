@@ -109,9 +109,9 @@ class Session(
         val body = plain.copyOfRange(1, plain.size)
         when (plain[0].toInt()) {
             PING -> packet(PONG, body)
-            AUDIO -> onAudio(((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF), body.copyOfRange(2, body.size))
-            MESSAGE -> deliver(ByteBuffer.wrap(body, 0, 4).int, body.copyOfRange(4, body.size))
-            ACK -> synchronized(this) {
+            AUDIO -> if (body.size >= 2) onAudio(((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF), body.copyOfRange(2, body.size))
+            MESSAGE -> if (body.size >= 5) deliver(ByteBuffer.wrap(body, 0, 4).int, body.copyOfRange(4, body.size))
+            ACK -> if (body.size >= 4) synchronized(this) {
                 val upto = ByteBuffer.wrap(body, 0, 4).int
                 unacked.keys.removeAll { it <= upto }
                 flush()
@@ -122,18 +122,25 @@ class Session(
 
     private fun deliver(seq: Int, piece: ByteArray) {
         val whole = mutableListOf<JSONObject>()
+        var overflow = false
         synchronized(this) {
-            if (seq >= nextIn) early[seq] = piece
+            if (seq >= nextIn && (early.containsKey(seq) || early.size < 256)) early[seq] = piece
             while (true) {
                 val next = early.remove(nextIn) ?: break
                 nextIn++
+                if (joined.size() + next.size - 1 > 8 * 1024 * 1024) {
+                    joined.reset()
+                    overflow = true
+                    break
+                }
                 joined.write(next, 1, next.size - 1)
                 if (next[0].toInt() == 0) {
-                    whole += JSONObject(joined.toString(Charsets.UTF_8.name()))
+                    try { whole += JSONObject(joined.toString(Charsets.UTF_8.name())) } catch (_: Exception) {}
                     joined.reset()
                 }
             }
         }
+        if (overflow) { close(); return }
         packet(ACK, ByteBuffer.allocate(4).putInt(nextIn - 1).array())
         whole.forEach(onMessage)
     }

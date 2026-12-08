@@ -1,4 +1,4 @@
-"""Bounded WifeLink media records, used inside the UDP session, paired USB stream, or BLE GATT link."""
+"""有界 WifeLink 媒体与消息帧协议：共用于 UDP 会话、配对 USB 专线与 BLE GATT 链路。"""
 from __future__ import annotations
 
 import asyncio
@@ -22,7 +22,7 @@ BLE_OVERHEAD = SEQ.size + 16
 BLE_MEDIA_20MS_SIZE = HEADER.size + BLE_OVERHEAD + 160  # 20 ms at 64 kbps CBR
 MAX_RECORD = 16384
 MAX_MESSAGE = 4 * 1024 * 1024
-MESSAGE_PIECE = 512  # Leave room for audio between reliable writes even at a small GATT MTU.
+MESSAGE_PIECE = 512  # 留出小 MTU 下穿插实时音频的余量
 USB_HELLO = b"WMR1"
 BLE_HELLO = b"WMB1"
 
@@ -49,7 +49,7 @@ class MessageParts:
         if (route != 0 or not stream or not 0 < len(payload) <= MESSAGE_PIECE
                 or index != self.index or (stream != self.stream if index else stream <= self.stream)
                 or len(self.data) + len(payload) > MAX_MESSAGE):
-            raise ValueError("invalid BLE message fragment")
+            raise ValueError("invalid relay message fragment")
         self.stream = stream
         self.data.extend(payload)
         if not last:
@@ -59,7 +59,7 @@ class MessageParts:
         self.data.clear()
         self.index = 0
         if not isinstance(message, dict):
-            raise ValueError("invalid BLE message")
+            raise ValueError("invalid relay message")
         return message
 
 
@@ -85,7 +85,7 @@ def ble_keys(private, public, key, hello, phone_public):
 
 
 class ReplayWindow:
-    """64-packet sliding anti-replay window for explicit sequence numbers."""
+    """64 包滑动防重放窗口。"""
 
     def __init__(self):
         self.highest = 0
@@ -109,7 +109,7 @@ class ReplayWindow:
 
 
 class BLE:
-    """One paired GATT link for reliable session messages and realtime audio."""
+    """单条配对 BLE GATT 链路：承载可靠会话消息与低码率实时音频。"""
 
     def __init__(self, conn, keys, device):
         self.conn, self.device = conn, device
@@ -194,7 +194,6 @@ class BLE:
         return True
 
     async def _audio_between_chunks(self):
-        # A framed CTRL_RX record must stay contiguous on that characteristic.
         for _ in range(len(self._audio)):
             if not self._audio or len(self._audio[0]) + BLE_OVERHEAD > self.conn.max_audio_size:
                 break
@@ -252,10 +251,16 @@ class BLE:
 
 
 class USB:
+    """配对 USB（usbmux）最高优先级有线通道：同时支持 48 kHz 无损 PCM 音频中转与零流量会话消息收发。"""
+
     def __init__(self, reader, writer, keys, device):
         self.reader, self.writer, self.device = reader, writer, device
         self.out, self.inc = ChaCha20Poly1305(keys[:32]), ChaCha20Poly1305(keys[32:])
         self.sent = self.got = 0
+        self.session = False
+        self.messages = MessageParts()
+        self._message_id = 0
+        self._closed = False
 
     @classmethod
     async def authenticate(cls, reader, writer, devices):
@@ -269,12 +274,36 @@ class USB:
             raise ValueError("unpaired phone")
         sealed = open_sealed(device.key, answer[8:], hello + device.dev)
         peer = unb64(sealed["e"])
-        return cls(reader, writer, usb_keys(private, peer, device.key, hello, peer), device)
+        wire = cls(reader, writer, usb_keys(private, peer, device.key, hello, peer), device)
+        wire.session = sealed.get("messages") is True
+        return wire
+
+    @property
+    def closed(self):
+        return self._closed or self.writer.is_closing()
+
+    def message(self, message) -> bool:
+        if not self.session or self.closed:
+            return False
+        data = metadata(message)
+        if not data or len(data) > MAX_MESSAGE:
+            return False
+        self._message_id += 1
+        sid = self._message_id
+        for offset in range(0, len(data), MESSAGE_PIECE):
+            end = offset + MESSAGE_PIECE
+            last = end >= len(data)
+            part = record(MESSAGE, 0, sid, (offset // MESSAGE_PIECE) * 2 + last, data[offset:end])
+            if not self.send(part, reliable=True):
+                return False
+        return True
 
     def send(self, data, *, reliable=False):
-        if self.writer.is_closing() or len(data) + 16 > MAX_RECORD:
+        if self.closed or len(data) + 16 > MAX_RECORD:
             return False
-        if self.writer.transport.get_write_buffer_size() > 8192:
+        buf_limit = 2 * MAX_MESSAGE if reliable else 8192
+        transport = getattr(self.writer, "transport", None)
+        if transport is not None and transport.get_write_buffer_size() > buf_limit:
             self.close()
             return False
         self.sent += 1
@@ -288,6 +317,7 @@ class USB:
         return self.inc.decrypt(self.got.to_bytes(12, "big"), data, USB_HELLO)
 
     def close(self):
+        self._closed = True
         self.writer.close()
 
 
@@ -303,7 +333,6 @@ class Opus:
         self.encoder.open()
 
     def encode(self, pcm):
-        # Packed s16 uses one plane; stereo samples inside it are interleaved L/R.
         audio = av.AudioFrame.from_ndarray(np.frombuffer(pcm, dtype="<i2").reshape(1, -1),
                                            format="s16", layout=self.layout)
         audio.sample_rate = 48000

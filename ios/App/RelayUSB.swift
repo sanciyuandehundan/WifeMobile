@@ -3,10 +3,14 @@ import Foundation
 import Network
 import WifeLink
 
-/// Only the USB tunnel reaches this listener. Its transport is independent of the chat connection.
+/// USB 有线本地隧道监听器（127.0.0.1:24680，usbmux）：在优先级 USB > Wi-Fi/蓝牙PAN > BLE 中居最高位，同时承载零流量会话消息与 48 kHz 无损 PCM 音频。
 final class RelayUSB {
     var record: (RelayRecord) -> Void = { _ in }
+    var received: ([String: Any]) -> Void = { _ in }
+    var connected: () -> Void = {}
     var disconnected: () -> Void = {}
+    private(set) var session = false
+
     private let vault: Vault
     private var listener: NWListener?
     private var connection: NWConnection?
@@ -14,8 +18,11 @@ final class RelayUSB {
     private var outbound: SymmetricKey?
     private var inbound: SymmetricKey?
     private var sent: UInt64 = 0
-    private var received: UInt64 = 0
+    private var receivedCount: UInt64 = 0
     private var writes = 0
+    private var messageID: UInt64 = 0
+    private var parts = RelayMessageParts()
+    private var route: UInt64 = 0
 
     init(vault: Vault) { self.vault = vault }
 
@@ -52,7 +59,7 @@ final class RelayUSB {
         }
         connection.start(queue: .main)
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self, weak connection] in
-            guard let self, self.connection === connection, self.received == 0 else { return }
+            guard let self, self.connection === connection, self.receivedCount == 0 else { return }
             self.close()
         }
     }
@@ -60,13 +67,17 @@ final class RelayUSB {
     private func close() {
         guard let connection else { return }
         self.connection = nil
+        session = false
+        route = 0
         connection.cancel()
         pending.removeAll(keepingCapacity: true)
+        parts = RelayMessageParts()
         outbound = nil
         inbound = nil
         sent = 0
-        received = 0
+        receivedCount = 0
         writes = 0
+        messageID = 0
         disconnected()
     }
 
@@ -74,8 +85,8 @@ final class RelayUSB {
         try ChaChaPoly.Nonce(data: Data(count: 4) + withUnsafeBytes(of: counter.bigEndian) { Data($0) })
     }
 
-    private func sendBytes(_ bytes: Data) {
-        guard let connection, writes < 8 else { return close() }
+    private func sendBytes(_ bytes: Data, reliable: Bool = false) {
+        guard let connection, writes < (reliable ? 256 : 16) else { return close() }
         writes += 1
         connection.send(content: RelayRecord.frame(bytes), completion: .contentProcessed { [weak self, weak connection] error in
             guard let self, self.connection === connection else { return }
@@ -84,13 +95,29 @@ final class RelayUSB {
         })
     }
 
-    func send(_ record: RelayRecord) {
+    func send(_ record: RelayRecord, reliable: Bool = false) {
         guard let outbound else { return }
         sent += 1
         guard let nonce = try? Self.nonce(sent),
               let box = try? ChaChaPoly.seal(record.bytes, using: outbound, nonce: nonce,
                                              authenticating: RelayRecord.hello) else { return close() }
-        sendBytes(box.ciphertext + box.tag)
+        sendBytes(box.ciphertext + box.tag, reliable: reliable)
+    }
+
+    @discardableResult
+    func message(_ message: [String: Any]) -> Bool {
+        guard session, outbound != nil else { return false }
+        let data = JSON.data(message)
+        guard !data.isEmpty, data.count <= RelayMessageParts.limit else { return false }
+        messageID += 1
+        let sid = messageID
+        var offset = 0
+        while offset < data.count {
+            let part = RelayMessageParts.part(data, stream: sid, offset: offset)
+            offset += part.payload.count
+            send(part, reliable: true)
+        }
+        return true
     }
 
     private func read(_ connection: NWConnection) {
@@ -112,11 +139,32 @@ final class RelayUSB {
 
     private func consume(_ packet: Data) -> Bool {
         if let inbound {
-            received += 1
-            guard packet.count >= 16, let nonce = try? Self.nonce(received),
+            receivedCount += 1
+            guard packet.count >= 16, let nonce = try? Self.nonce(receivedCount),
                   let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: packet.dropLast(16), tag: packet.suffix(16)),
                   let plain = try? ChaChaPoly.open(box, using: inbound, authenticating: RelayRecord.hello),
                   let parsed = RelayRecord(plain) else { return false }
+            if parsed.track == .message {
+                guard session else { return false }
+                do {
+                    if let data = try parts.receive(parsed) {
+                        guard let message = JSON.object(data) else { return false }
+                        received(message)
+                    }
+                } catch { return false }
+                return true
+            }
+            if parsed.track == .control, let body = JSON.object(parsed.payload) {
+                let action = body["action"] as? String
+                if !session, action == "offer", body["messages"] as? Bool == true {
+                    route = parsed.route
+                    session = true
+                    connected()
+                } else if session, action == "pulse" {
+                    send(RelayRecord(.control, route: route, payload: JSON.data(["action": "ping"])), reliable: true)
+                    return true
+                }
+            }
             record(parsed)
             return true
         }
@@ -129,7 +177,7 @@ final class RelayUSB {
         else { return false }
         inbound = SymmetricKey(data: keys.prefix(32))
         outbound = SymmetricKey(data: keys.suffix(32))
-        sendBytes(device + Crypto.seal(link, ["e": Crypto.b64(phone)], aad: packet + device))
+        sendBytes(device + Crypto.seal(link, ["e": Crypto.b64(phone), "messages": true], aad: packet + device), reliable: true)
         return true
     }
 }

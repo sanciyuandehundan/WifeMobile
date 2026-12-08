@@ -1,14 +1,13 @@
 import CryptoKit
 import Foundation
 
-/// BitTorrent's DHT as a read-only node (BEP 43): the phone only looks up where the computer is, when it can't reach
-/// it. It never asks BT's entry nodes; it starts from the nodes the computer gave it.
+/// 手机端只读 BitTorrent DHT 查询器（BEP 43 ro=1）：仅在直连电脑全部超时后按电脑下发的缓存节点查一次，绝不询问公共引导节点。
 final class Dht {
     private let id = Crypto.bytes(20)
     private let send: (Data, Endpoint) -> Void
     private let lock = NSLock()
     private var pending: [Data: (DispatchSemaphore, Ben?)] = [:]
-    /// "ip:port" → node id: nodes that answered lately (the caller saves them).
+    /// "ip:port" → node id：最近有应答的 DHT 节点。
     private(set) var nodes: [String: Data] = [:]
 
     init(send: @escaping (Data, Endpoint) -> Void) { self.send = send }
@@ -63,11 +62,13 @@ final class Dht {
         return port != 0 && !(private10 || private172 || private192 || local || link || multicast)
     }
 
-    /// Walks towards target, eight queries at a time; the replies of the nodes that answered.
+    /// 每次向距离目标最近的最多 8 个未查节点并发查询，收敛获取应答。
     private func lookup(_ target: Data, _ method: String, _ args: [String: Ben]) -> [Ben] {
         lock.lock()
         var known: [Endpoint: Data] = [:]
-        for (address, nodeId) in nodes { if let e = Endpoint(address) { known[e] = nodeId } }
+        for (address, nodeId) in nodes where nodeId.count == 20 {
+            if let e = Endpoint(address) { known[e] = nodeId }
+        }
         lock.unlock()
         var asked = Set<Endpoint>(), answers: [Endpoint: Ben] = [:]
         while true {
@@ -84,7 +85,7 @@ final class Dht {
                 results.unlock()
             }
             for (e, reply) in zip(todo, replies) {
-                guard let reply else {
+                guard let reply, let repliedId = reply["id"]?.data, repliedId.count == 20 else {
                     known.removeValue(forKey: e)
                     lock.lock()
                     nodes.removeValue(forKey: e.description)
@@ -92,9 +93,9 @@ final class Dht {
                     continue
                 }
                 answers[e] = reply
-                known[e] = reply["id"]?.data
-                guard let compact = reply["nodes"]?.data.map({ [UInt8]($0) }) else { continue }
-                for i in stride(from: 0, to: compact.count - 25, by: 26) {
+                known[e] = repliedId
+                guard let compact = reply["nodes"]?.data.map({ [UInt8]($0) }), compact.count >= 26 else { continue }
+                for i in stride(from: 0, through: compact.count - 26, by: 26) {
                     let ip = Array(compact[(i + 20)..<(i + 24)]), port = UInt16(compact[i + 24]) << 8 | UInt16(compact[i + 25])
                     let found = Endpoint(host: ip.map { String($0) }.joined(separator: "."), port: port)
                     if known[found] == nil, Dht.usable(ip, port: port) { known[found] = Data(compact[i..<(i + 20)]) }
@@ -104,7 +105,7 @@ final class Dht {
         return Array(answers.values)
     }
 
-    /// The newest correctly signed value of a BEP 44 mutable item.
+    /// 读取并验签最新的 BEP 44 可变条目。
     func get(_ publicKey: Data, salt: Data) -> Data? {
         let target = Data(Insecure.SHA1.hash(data: publicKey + salt))
         var best: (Int64, Data)?

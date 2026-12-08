@@ -1,10 +1,10 @@
 import CryptoKit
 import Foundation
 
-/// One session's packets (protocol.md 会话), the same as pc/mobile/session.py and the Android Session.kt.
+/// 单条加密会话（protocol.md 会话），与 pc/mobile/session.py 及 Android Session.kt 协议完全对齐。
 public final class Session {
     public static let ping: UInt8 = 1, pong: UInt8 = 2, audio: UInt8 = 3, message: UInt8 = 4, ack: UInt8 = 5, bye: UInt8 = 6
-    static let piece = 1000, window = 32
+    static let piece = 1000, window = 32, maxEarly = 256, maxJoined = 8 * 1024 * 1024
 
     public let sid: Data
     public private(set) var address: Endpoint
@@ -12,7 +12,7 @@ public final class Session {
     public var onAudio: (Int, Data) -> Void = { _, _ in }
     public var onRelay: (Data) -> Void = { _ in }
     public var onClosed: () -> Void = {}
-    /// Seconds between pings, the pace the computer was told (5 with the app in front).
+    /// 心跳间隔秒数（前台 5 秒，后台常驻 45 秒）。
     public var pingEvery: TimeInterval
 
     private let send: (Data, Endpoint) -> Void
@@ -24,13 +24,12 @@ public final class Session {
     private var recent = Set<UInt64>()
     private var nextOut: UInt32 = 0
     private var unacked: [UInt32: (Data, Date)] = [:]
-    private var waiting: [Data] = []                   // message pieces waiting for room among the 32 unconfirmed
+    private var waiting: [Data] = []
     private var nextIn: UInt32 = 1
     private var early: [UInt32: Data] = [:]
     private var joined = Data()
     private var audioSeq: UInt16 = 0
     private var lastPing = Date.distantPast
-    /// How many packets went out and came in (shown during a call, to tell which way a problem is).
     public private(set) var sent = 0
     public private(set) var got = 0
     public private(set) var heard = Date()
@@ -79,7 +78,7 @@ public final class Session {
 
     public func message(_ message: [String: Any]) { self.message(json: JSON.data(message)) }
 
-    /// Reliable and in order; long messages go in 1000-byte pieces, at most 32 of them out unconfirmed.
+    /// 可靠有序分片发送，最多 32 片未确认在途。
     public func message(json data: Data) {
         let pieces = data.isEmpty ? [Data()] : stride(from: 0, to: data.count, by: Session.piece).map {
             Data(data[$0..<min($0 + Session.piece, data.count)]) }
@@ -117,6 +116,14 @@ public final class Session {
         if !was { onClosed() }
     }
 
+    /// 立即发一帧心跳（用于网络刚切换时快速探测会话是否仍可通达）。
+    public func probeNow() {
+        lock.lock()
+        lastPing = Date()
+        lock.unlock()
+        packet(Session.ping, withUnsafeBytes(of: UInt64(Crypto.now()).bigEndian) { Data($0) })
+    }
+
     public func received(_ data: Data, from: Endpoint) {
         let bytes = Data(data)
         guard bytes.count >= 31, !closed else { return }
@@ -124,15 +131,15 @@ public final class Session {
         let counterBytes = Data(header.suffix(8))
         let counter = counterBytes.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         lock.lock()
-        guard counter > top || (counter + 64 > top && !recent.contains(counter)),
+        guard counter > 0, counter > top || (top - counter < 64 && !recent.contains(counter)),
               let box = try? ChaChaPoly.SealedBox(nonce: Session.nonce(counterBytes), ciphertext: bytes[14..<(bytes.count - 16)],
                                                   tag: bytes.suffix(16)),
               let plain = try? ChaChaPoly.open(box, using: recvKey, authenticating: header) else { return lock.unlock() }
         got += 1
         top = max(top, counter)
         recent.insert(counter)
-        recent = recent.filter { $0 + 64 > top }
-        address = from                                  // follow his phone when it changes networks
+        recent = recent.filter { top - $0 < 64 }
+        address = from
         heard = Date()
         lock.unlock()
         let kind = plain[plain.startIndex]
@@ -161,23 +168,36 @@ public final class Session {
 
     private func deliver(_ seq: UInt32, _ piece: Data) {
         var whole: [[String: Any]] = []
+        var overflow = false
         lock.lock()
-        if seq >= nextIn { early[seq] = piece }
+        if seq >= nextIn, early[seq] != nil || early.count < Session.maxEarly {
+            early[seq] = piece
+        }
         while let next = early.removeValue(forKey: nextIn) {
-            nextIn += 1
-            joined += next.dropFirst()
+            nextIn &+= 1
+            let chunk = next.dropFirst()
+            if joined.count + chunk.count > Session.maxJoined {
+                joined.removeAll()
+                overflow = true
+                break
+            }
+            joined += chunk
             if next[next.startIndex] == 0 {
                 if let message = JSON.object(joined) { whole.append(message) }
                 joined = Data()
             }
         }
-        let upto = nextIn - 1
+        let upto = nextIn &- 1
         lock.unlock()
+        if overflow {
+            close()
+            return
+        }
         packet(Session.ack, withUnsafeBytes(of: upto.bigEndian) { Data($0) })
         whole.forEach(onMessage)
     }
 
-    /// Call every 100 ms: resends what wasn't confirmed, pings at its pace, ends after 4 pings of silence (20 s at least).
+    /// 每 100 ms 驱动：重传超 300 ms 未确认分片，按节拍发心跳，静默满 4 拍关闭。
     public func tick(_ now: Date = Date()) {
         if now.timeIntervalSince(heard) > max(20, 4 * pingEvery) { return close() }
         lock.lock()

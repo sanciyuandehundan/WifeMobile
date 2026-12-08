@@ -1,4 +1,4 @@
-"""One session's packets (protocol.md "会话"): encrypted with the session's keys, pings, Opus frames, reliable messages."""
+"""单条会话封包处理（protocol.md「会话」）：会话密钥加密、心跳保活、Opus 实时帧与有序分片可靠消息。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,8 @@ from .crypto import b64, hk
 PING, PONG, AUDIO, MESSAGE, ACK, BYE = 1, 2, 3, 4, 5, 6
 RELAY = 7
 DEAD, RESEND, PIECE, WINDOW = 20.0, 0.3, 1000, 32
+MAX_EARLY = 256
+MAX_JOINED = 8 * 1024 * 1024
 
 
 def session_keys(private: X25519PrivateKey, peer: bytes, link: bytes, sid: bytes, e_phone: bytes,
@@ -31,14 +33,14 @@ class Session:
         self._out, self._in = ChaCha20Poly1305(send_key), ChaCha20Poly1305(recv_key)
         self.on_message, self.on_audio, self.on_closed = on_message, on_audio, on_closed
         self.on_relay = lambda data: None
-        self.ping_every = ping              # the phone's pace (protocol.md: 5 s in front, 45 s for the resident service)
+        self.ping_every = ping              # 手机端心跳间隔（前台 5 秒，后台常驻 45 秒）
         self._n = 0
         self._top, self._recent = 0, set()
         self._next_out, self._unacked, self._waiting = 0, {}, deque()
         self._next_in, self._early, self._joined = 1, {}, bytearray()
         self._audio = 0
         self.heard = time.monotonic()
-        self.got = {"包": 0, "声音": 0, "消息": 0}       # what came from the other side (logged when it ends)
+        self.got = {"包": 0, "声音": 0, "消息": 0}
         self.closed = False
 
     @property
@@ -73,8 +75,7 @@ class Session:
         return True
 
     def message(self, message: dict) -> None:
-        """Reliable and in order. Long ones go in 1000-byte pieces (a bigger datagram gets cut up on the way and
-        mobile networks often lose one of the parts), at most 32 of them out unconfirmed: a photo is hundreds."""
+        """可靠有序分片发送：每片 1000 字节防移动网络 IP 分片丢包，最多 32 片未确认在途。"""
         data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()
         pieces = [data[i:i + PIECE] for i in range(0, len(data), PIECE)] or [b""]
         for i, piece in enumerate(pieces):
@@ -99,9 +100,11 @@ class Session:
 
     # ── receiving ──
     def _fresh(self, n: int) -> bool:
+        if n <= 0:
+            return False
         if n > self._top:
             return True
-        return n > self._top - 64 and n not in self._recent
+        return self._top - n < 64 and n not in self._recent
 
     def received(self, data: bytes, addr) -> None:
         if len(data) < 31 or self.closed:
@@ -114,20 +117,20 @@ class Session:
         except InvalidTag:
             return
         self._top = max(self._top, n)
-        self._recent = {m for m in self._recent if m > self._top - 64} | {n}
-        self.addr, self.heard = addr, time.monotonic()      # follow him when his phone changes networks
+        self._recent = {m for m in self._recent if self._top - m < 64} | {n}
+        self.addr, self.heard = addr, time.monotonic()      # 手机切网（Wi-Fi ↔ 4G/5G）后自动跟随新源地址漫游
         kind, body = plain[0], plain[1:]
         self.got["包"] += 1
         self.got["声音" if kind == AUDIO else "消息"] += kind in (AUDIO, MESSAGE)
         if kind == PING:
             self._packet(PONG, body)
-        elif kind == AUDIO:
+        elif kind == AUDIO and len(body) >= 2:
             self.on_audio(int.from_bytes(body[:2], "big"), body[2:])
-        elif kind == RELAY:
+        elif kind == RELAY and len(body) <= 1169:
             self.on_relay(body)
-        elif kind == MESSAGE:
+        elif kind == MESSAGE and len(body) >= 5:
             self._deliver(int.from_bytes(body[:4], "big"), body[4:])
-        elif kind == ACK:
+        elif kind == ACK and len(body) >= 4:
             upto = int.from_bytes(body[:4], "big")
             self._unacked = {s: v for s, v in self._unacked.items() if s > upto}
             self._flush()
@@ -135,19 +138,28 @@ class Session:
             self.close()
 
     def _deliver(self, seq: int, data: bytes) -> None:
-        if seq >= self._next_in:
+        if seq >= self._next_in and (seq in self._early or len(self._early) < MAX_EARLY):
             self._early[seq] = data
         while self._next_in in self._early:
             piece = self._early.pop(self._next_in)
             self._next_in += 1
+            if len(self._joined) + len(piece) - 1 > MAX_JOINED:
+                self._joined.clear()
+                self.close()
+                return
             self._joined += piece[1:]
             if piece[0] == 0:
                 joined, self._joined = bytes(self._joined), bytearray()
-                self.on_message(json.loads(joined))
+                try:
+                    parsed = json.loads(joined)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    self.on_message(parsed)
         self._packet(ACK, (self._next_in - 1).to_bytes(4, "big"))
 
     async def run(self) -> None:
-        """Resend unconfirmed messages, ping at the phone's pace (it keeps its NAT open), end after 4 pings of silence."""
+        """重传未确认分片、按手机节拍发心跳维持 NAT 映射，静默超过 4 个周期关闭会话。"""
         last_ping = 0.0
         while not self.closed:
             await asyncio.sleep(0.1)

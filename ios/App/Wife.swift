@@ -1,12 +1,12 @@
 import AVFoundation
 import BackgroundTasks
+import Network
 import SwiftUI
 import UIKit
 import UserNotifications
 import WifeLink
 
-/// The app's one state: the link to the computer, the session on it, the conversation. Published values change on the
-/// main thread only.
+/// iPhone 应用全局状态：与电脑的链路（严格遵循优先级 USB > Wi-Fi/蓝牙PAN > BLE）、外网 4G/5G 切网即时自动重连、后台保活与离席唤醒。
 final class Wife: ObservableObject {
     static let shared = Wife()
     static let fetchTask = "io.wife.mobile.fetch"
@@ -26,6 +26,7 @@ final class Wife: ObservableObject {
     @Published var away = false
     @Published var sleepAvailable = false
     @Published var sleeping = false
+    @Published var pcBtPanProtected: Bool?
     @Published var muted = false {
         didSet {
             voice?.muted = muted
@@ -38,7 +39,7 @@ final class Wife: ObservableObject {
         }
     }
     @Published var items: [Item] = []
-    @Published var typing = ""                  // her reply as she writes it
+    @Published var typing = ""
     @Published var inCall = false
     @Published var near = true
     @Published var speaker = true { didSet { voice?.speaker = speaker } }
@@ -54,12 +55,17 @@ final class Wife: ObservableObject {
             if !autoPlayVoice { autoVoiceQueue.removeAll() }
         }
     }
-    /// Connected in the background too, her words popping up at once (Stay: silence keeps iOS from stopping Wife).
     @Published var stayConnected = UserDefaults.standard.object(forKey: "stayConnected") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(stayConnected, forKey: "stayConnected")
             if !front { background() }
+            updateNetworkWatch()
             updateSensors()
+        }
+    }
+    @Published var cellularDataGuard = UserDefaults.standard.object(forKey: "cellularDataGuard") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(cellularDataGuard, forKey: "cellularDataGuard")
         }
     }
     @Published var cameraEnabled = UserDefaults.standard.bool(forKey: "cameraEnabled") {
@@ -99,14 +105,31 @@ final class Wife: ObservableObject {
         }
     }
     @Published var voiceprints = 0
-    @Published var enrolling = ""               // what the computer said about the last voiceprint recording
+    @Published var enrolling = ""
+    @Published var enrollingBusy = false
+    @Published var enrollFailed = false
+    @Published var enrollConfirmed = 0
     @Published var note = ""
 
     let keep = Vault()
     let chat = Chat()
     let player = Player()
+    private lazy var usb: RelayUSB = {
+        let tunnel = RelayUSB(vault: keep)
+        tunnel.received = { [weak self] in self?.heard($0) }
+        tunnel.connected = { [weak self] in self?.usbConnected() }
+        tunnel.disconnected = { [weak self] in
+            guard let self else { return }
+            self.computerAudio.usbEnded()
+            self.updateConnection()
+            if self.session == nil && (self.front || self.stayConnected || self.computerAudio.enabled) {
+                self.reconnectImmediately(reopenSockets: true)
+            }
+        }
+        return tunnel
+    }()
     lazy var computerAudio: ComputerAudio = {
-        let relay = ComputerAudio(vault: keep, ble: bluetooth)
+        let relay = ComputerAudio(usb: usb, ble: bluetooth)
         relay.stopMessage = { [weak self] in self?.player.stop() }
         relay.voiceEnded = { [weak self] in self?.playNextVoice() }
         return relay
@@ -116,8 +139,13 @@ final class Wife: ObservableObject {
         ble.received = { [weak self] in self?.heard($0) }
         ble.connected = { [weak self] in self?.bluetoothConnected() }
         ble.disconnected = { [weak self] in
-            self?.computerAudio.bluetoothEnded()
-            self?.updateConnection()
+            guard let self else { return }
+            self.computerAudio.bluetoothEnded()
+            self.updateConnection()
+            // 拿着手机走出电脑蓝牙范围时，立即拉起 4G/5G IPv6 或 DHT 外网无线会话
+            if self.session == nil && (self.front || self.stayConnected || self.computerAudio.enabled) {
+                self.reconnectImmediately(reopenSockets: true)
+            }
         }
         return ble
     }()
@@ -129,9 +157,15 @@ final class Wife: ObservableObject {
     private let healthLifeMonitor = HealthLifeMonitor()
     private let lifeStateMonitor = LifeStateMonitor(headPose: .shared)
     private var hostGates: [String: Bool] = [:]
-    lazy var link: WifeLink.Link = {                 // SwiftUI has a Link of its own
+    lazy var link: WifeLink.Link = {
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
+        link.onSocketLost = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.paired, self.front || self.stayConnected || self.computerAudio.enabled || self.inCall else { return }
+                self.reconnectImmediately(reopenSockets: true)
+            }
+        }
         return link
     }()
     private var session: Session?
@@ -139,6 +173,11 @@ final class Wife: ObservableObject {
     private var bedtime: Voice?
     private var ticker: DispatchSourceTimer?
     private let work = DispatchQueue(label: "wife", qos: .userInitiated)
+    private let netQueue = DispatchQueue(label: "wife.netpath", qos: .utility)
+    private var netMonitor: NWPathMonitor?
+    private var netSignature = ""
+    private var netMetered = false
+    private var bgReconnectTask: UIBackgroundTaskIdentifier = .invalid
     private var front = false
     private var attempts = 0
     private var retry: DispatchWorkItem?
@@ -148,16 +187,17 @@ final class Wife: ObservableObject {
     private var sentItems = Set<String>()
     private var character = ""
     private var avatarID = ""
+    private var clearingVoiceprint = false
     private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("wife-avatar.jpg")
 
     init() {
         refresh()
         player.finished = { [weak self] in self?.playNextVoice() }
-        phoneAudio.beforeRecording = { [weak self] in
+        phoneAudio.beforeRecording = { [weak self] voiceprint in
             guard let self else { return (.record, {}) }
             self.player.stop()
-            if self.computerAudio.enabled { return self.computerAudio.parkForRecording() }
+            if self.computerAudio.enabled { return self.computerAudio.parkForRecording(voiceprint: voiceprint) }
             self.bedtime?.pausePlayback()
             return (.record, { [weak self] in self?.bedtime?.resumePlayback() })
         }
@@ -212,7 +252,6 @@ final class Wife: ObservableObject {
         let name = message["name"] as? String ?? ""
         let character = message["character"] as? String ?? ""
         let saved = keep.load()
-        // Old computers may send a cached card for a role they have already left.
         let authoritative = !card || message["character"] != nil
         let useRole = (!name.isEmpty || !character.isEmpty) && (authoritative || saved["her"] == nil)
         let cacheRole = useRole && authoritative && (saved["her"] as? String != name || saved["character"] as? String != character)
@@ -246,59 +285,144 @@ final class Wife: ObservableObject {
         }
     }
 
-    // ── in front, behind, woken by iOS ──
+    // ── 前台、后台保活与网络切换监控 ──
 
     func foreground() {
         front = true
+        endBackgroundReconnectTask()
         phoneAudio.stay(false)
         refresh()
-        updateBluetooth()
+        updateDedicatedLinks()
+        updateNetworkWatch()
         updateSensors()
         healthLifeMonitor.refreshNow()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         guard paired else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        if let session {
+        if let session, !session.closed, !link.socketsDead {
             pace(session, 5)
             send(hello("open"))
             return
         }
         send(hello("open"))
-        work.async {
-            if self.link.session == nil { self.link.reopen() }     // iOS may have taken the sockets back
-            self.link.whereIs()                                      // at home: learn the computer's addresses
-            DispatchQueue.main.async { self.connect() }
-        }
+        reconnectImmediately(reopenSockets: true, queryLan: true)
     }
 
     func background() {
         front = false
         autoVoiceQueue.removeAll()
         scheduleFetch()
-        updateBluetooth()
+        updateDedicatedLinks()
+        updateNetworkWatch()
         updateSensors()
         guard !inCall else { return }
         guard paired, stayConnected || computerAudio.enabled || bedtime != nil else {
             phoneAudio.stay(false)
             retry?.cancel()
+            retry = nil
             session?.hangUp()
             return
         }
         phoneAudio.stay(stayConnected)
-        if let session { pace(session, 45) }
+        if let session {
+            pace(session, 45)
+        } else if stayConnected {
+            reconnectImmediately(reopenSockets: true)
+        }
         send(hello("standby"))
     }
 
-    private func updateBluetooth() {
+    private func updateDedicatedLinks() {
         if paired && (front || stayConnected || computerAudio.enabled) {
             _ = computerAudio
+            try? usb.start()
             bluetooth.start()
         } else {
+            usb.stop()
             bluetooth.stop()
         }
     }
 
-    /// How often both sides ping: often in front, seldom in the background (protocol.md 会话).
+    /// 独立监听 Wi-Fi ↔ 4G/5G 蜂窝切网（不受感官开关制约）：脱离家庭 Wi-Fi 时立即重建 UDP 套接字并发起 IPv6/DHT 外网重连。
+    private func updateNetworkWatch() {
+        let shouldWatch = paired && (front || stayConnected || computerAudio.enabled || sleeping || inCall)
+        if shouldWatch {
+            guard netMonitor == nil else { return }
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let kind: String
+                if path.status != .satisfied {
+                    kind = "none"
+                } else if path.usesInterfaceType(.wifi) {
+                    kind = "wifi"
+                } else if path.usesInterfaceType(.cellular) {
+                    kind = "cellular"
+                } else if path.usesInterfaceType(.wiredEthernet) {
+                    kind = "wired"
+                } else {
+                    kind = "other"
+                }
+                let sig = "\(kind):\(path.status == .satisfied)"
+                let metered = path.usesInterfaceType(.cellular) || path.isExpensive || path.isConstrained
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleNetworkPath(signature: sig, satisfied: path.status == .satisfied, metered: metered)
+                }
+            }
+            monitor.start(queue: netQueue)
+            netMonitor = monitor
+        } else {
+            netMonitor?.cancel()
+            netMonitor = nil
+            netSignature = ""
+        }
+    }
+
+    private func handleNetworkPath(signature: String, satisfied: Bool, metered: Bool) {
+        netMetered = metered
+        let previous = netSignature
+        netSignature = signature
+        guard !previous.isEmpty, previous != signature, satisfied else { return }
+        // 网络接口已切换（如离开家 Wi-Fi 切到 4G/5G，或刚回到家 Wi-Fi）：旧套接字绑定已失效，立即重开并拨号，无需等 180 秒超时
+        if let old = session {
+            old.close()
+        }
+        reconnectImmediately(reopenSockets: true, queryLan: signature.hasPrefix("wifi:"))
+    }
+
+    private func beginBackgroundReconnectTask() {
+        guard !front, bgReconnectTask == .invalid else { return }
+        bgReconnectTask = UIApplication.shared.beginBackgroundTask(withName: "WifeReconnect") { [weak self] in
+            self?.endBackgroundReconnectTask()
+        }
+    }
+
+    private func endBackgroundReconnectTask() {
+        guard bgReconnectTask != .invalid else { return }
+        let task = bgReconnectTask
+        bgReconnectTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
+    }
+
+    private func reconnectImmediately(reopenSockets: Bool, queryLan: Bool = false) {
+        guard paired else { return }
+        retry?.cancel()
+        retry = nil
+        attempts = 0
+        if !front && stayConnected {
+            phoneAudio.stay(true)
+            beginBackgroundReconnectTask()
+        }
+        work.async {
+            if reopenSockets && self.link.session == nil {
+                self.link.reopen()
+            }
+            if queryLan {
+                self.link.whereIs()
+            }
+            DispatchQueue.main.async { self.connect() }
+        }
+    }
+
     private func pace(_ session: Session, _ seconds: Int) {
         session.pingEvery = TimeInterval(seconds)
         session.message(["type": "pace", "ping": seconds])
@@ -310,7 +434,6 @@ final class Wife: ObservableObject {
         try? BGTaskScheduler.shared.submit(request)
     }
 
-    /// iOS woke the app for a moment: fetch what she said meanwhile (the computer keeps it), show it, hang up.
     func fetch(_ task: BGAppRefreshTask) {
         scheduleFetch()
         DispatchQueue.main.async {
@@ -343,7 +466,7 @@ final class Wife: ObservableObject {
         task.setTaskCompleted(success: true)
     }
 
-    // ── the session ──
+    // ── 会话与通道优先级（USB > Wi-Fi/蓝牙PAN > BLE） ──
 
     private func hello(_ app: String) -> [String: Any] {
         ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID, "voice_replies": voiceReplies]
@@ -351,6 +474,9 @@ final class Wife: ObservableObject {
 
     @discardableResult
     private func send(_ message: [String: Any]) -> Bool {
+        if usb.session && usb.message(message) {
+            return true
+        }
         if let session, !session.closed {
             session.message(message)
             return true
@@ -359,8 +485,11 @@ final class Wife: ObservableObject {
     }
 
     private func updateConnection() {
-        let wifi = session?.closed == false
-        let via: String? = bluetooth.session ? (wifi ? "无线与蓝牙" : "蓝牙") : (wifi ? "无线" : nil)
+        var parts: [String] = []
+        if usb.session { parts.append("USB") }
+        if session?.closed == false { parts.append("无线") }
+        if bluetooth.session { parts.append("蓝牙") }
+        let via: String? = parts.isEmpty ? nil : parts.joined(separator: "与")
         if connectionVia != via { connectionVia = via }
         if connected && note == "确认电脑上的 Wife 开着，再连一次。" { note = "" }
         if !connected {
@@ -370,9 +499,15 @@ final class Wife: ObservableObject {
         }
     }
 
+    private func usbConnected() {
+        updateConnection()
+        sentItems.removeAll()
+        _ = usb.message(hello(front ? "open" : "standby"))
+    }
+
     private func bluetoothConnected() {
         updateConnection()
-        if session == nil {
+        if !usb.session && session == nil {
             sentItems.removeAll()
             bluetooth.message(hello(front ? "open" : "standby"))
         }
@@ -380,13 +515,18 @@ final class Wife: ObservableObject {
 
     func connect() {
         guard paired, session == nil, !connecting else { return }
+        retry?.cancel()
+        retry = nil
         connecting = true
         let staying = !front && fetching == nil
         let app = front ? "open" : staying ? "standby" : "fetch"
         let relay = computerAudio
+        if staying && stayConnected { beginBackgroundReconnectTask() }
         work.async {
+            if self.link.socketsDead { self.link.reopen() }
             let made = self.link.dial(ping: staying ? 45 : 5) { session in
-                session.onMessage = { [weak session] message in DispatchQueue.main.async {
+                session.onMessage = { [weak self, weak session] message in DispatchQueue.main.async {
+                    guard let self else { return }
                     if let type = message["type"] as? String, type.hasPrefix("relay-"),
                        self.session !== session { return }
                     self.heard(message)
@@ -395,10 +535,11 @@ final class Wife: ObservableObject {
                 session.onRelay = { [weak session] bytes in
                     if let session { relay.enqueue(bytes, session: session) }
                 }
-                session.onClosed = { DispatchQueue.main.async { self.closed(session) } }
+                session.onClosed = { [weak self] in DispatchQueue.main.async { self?.closed(session) } }
             }
             DispatchQueue.main.async {
                 self.connecting = false
+                self.endBackgroundReconnectTask()
                 guard let made else {
                     if !self.connected { self.note = "确认电脑上的 Wife 开着，再连一次。" }
                     if self.fetching != nil { self.fetched() } else { self.retryLater() }
@@ -410,6 +551,9 @@ final class Wife: ObservableObject {
     }
 
     private func opened(_ session: Session, app: String) {
+        retry?.cancel()
+        retry = nil
+        ticker?.cancel()
         self.session = session
         computerAudio.setSession(session)
         updateConnection()
@@ -440,6 +584,8 @@ final class Wife: ObservableObject {
     }
 
     private func retryLater() {
+        retry?.cancel()
+        retry = nil
         guard front || stayConnected || computerAudio.enabled, paired else { return }
         attempts += 1
         let wait = [2.0, 5, 10, 30][min(attempts - 1, 3)]
@@ -448,7 +594,7 @@ final class Wife: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: again)
     }
 
-    // ── what the computer says ──
+    // ── 处理电脑下行消息 ──
 
     private func heard(_ message: [String: Any]) {
         if fetching != nil { quietThenFetched(after: 3) }
@@ -456,10 +602,14 @@ final class Wife: ObservableObject {
         case "relay-record", "relay-status":
             computerAudio.wireless(message)
         case "state":
+            let wasAway = away
             awake = message["awake"] as? Bool
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             voiceprints = (message["voiceprint"] as? NSNumber)?.intValue ?? voiceprints
+            if let pan = message["bt_pan_protected"] as? Bool {
+                pcBtPanProtected = pan
+            }
             if let rawGates = message["gates"] as? [String: Any] {
                 var parsed: [String: Bool] = [:]
                 for (key, value) in rawGates {
@@ -476,6 +626,13 @@ final class Wife: ObservableObject {
                 clearAvatar()
             }
             if awake == true { resend() } else { sentItems.removeAll() }
+            // 电脑检测到人离开座位（away: false -> true）：若当前仅靠蓝牙/USB 连着而未建无线会话，立即自动拉起无线会话防走出房间断联
+            if away && !wasAway {
+                if !front && stayConnected { phoneAudio.stay(true) }
+                if session == nil && (front || stayConnected || computerAudio.enabled) {
+                    reconnectImmediately(reopenSockets: false)
+                }
+            }
         case "avatar":
             guard let id = message["id"] as? String, !id.isEmpty, id != avatarID,
                   let jpeg = (message["jpeg"] as? String).flatMap(Crypto.unb64),
@@ -522,8 +679,17 @@ final class Wife: ObservableObject {
         case "call":
             if let reason = message["note"] as? String { note = reason }
         case "voiceprint":
+            enrollingBusy = false
             voiceprints = (message["count"] as? NSNumber)?.intValue ?? voiceprints
-            enrolling = message["error"] as? String ?? "电脑记下了"
+            if let err = message["error"] as? String, !err.isEmpty {
+                enrollFailed = true
+                enrolling = err
+            } else {
+                enrollFailed = false
+                enrolling = clearingVoiceprint ? "已清掉手机声纹" : "电脑记下了"
+                if !clearingVoiceprint { enrollConfirmed += 1 }
+            }
+            clearingVoiceprint = false
         case "here":
             work.async { self.link.remember(message) }
         case "card":
@@ -562,7 +728,7 @@ final class Wife: ObservableObject {
             store.add(Item(id: id, his: false, t: rawT,
                            kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
                       voice: voice)
-        } else if let voice, newVoice {                              // her voice for words already here
+        } else if let voice, newVoice {
             store.update(id, voice: voice) {
                 $0.kind = .voice
                 $0.ms = ms
@@ -605,7 +771,7 @@ final class Wife: ObservableObject {
                                                                      trigger: nil))
     }
 
-    // ── what he sends ──
+    // ── 手机上行发送 ──
 
     func type(_ text: String) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -631,6 +797,10 @@ final class Wife: ObservableObject {
     private func initSensors() {
         cameraSampler.onFrame = { [weak self] jpeg, trigger, facing, ts in
             guard let self, self.connected, self.cameraEnabled, self.hostAllows("camera") else { return }
+            // 开启省流量保护且处于蜂窝/低数据模式（且未插 USB 专线）时，跳过周期性画面抽帧，仅保留主动说话触发帧
+            if self.cellularDataGuard && self.netMetered && !self.usb.session && trigger == "periodic" {
+                return
+            }
             self.send(["type": "camera_frame", "ts": ts, "trigger": trigger, "facing": facing, "jpeg": Crypto.b64(jpeg)])
         }
         touchSensor.onTouch = { [weak self] gesture, intensity, durationMs in
@@ -653,6 +823,11 @@ final class Wife: ObservableObject {
         healthLifeMonitor.onHealth = { [weak self] payload in
             guard let self, self.connected, self.healthSleepEnabled, self.hostAllows("health_sleep") else { return }
             self.send(payload)
+        }
+        healthLifeMonitor.onUnavailable = { [weak self] reason in
+            guard let self, self.healthSleepEnabled else { return }
+            self.healthSleepEnabled = false
+            self.note = reason
         }
         lifeStateMonitor.onLifeState = { [weak self] payload in
             guard let self, self.connected else { return }
@@ -686,7 +861,6 @@ final class Wife: ObservableObject {
         )
     }
 
-    /// A photo, its longest side made at most 1600 pixels (protocol.md).
     func sendPhoto(_ image: UIImage, caption: String = "") {
         let scale = min(1, 1600 / max(image.size.width, image.size.height))
         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
@@ -732,7 +906,6 @@ final class Wife: ObservableObject {
         return message
     }
 
-    /// His items the computer has not confirmed: sent again whenever she is awake on a new session.
     private func resend() {
         guard connected, chat.key != "unassigned" else { return }
         for item in chat.items where item.his && item.pending && !sentItems.contains(item.id) {
@@ -786,17 +959,19 @@ final class Wife: ObservableObject {
         }
         sleeping = true
         note = ""
+        updateNetworkWatch()
         updateSensors()
     }
 
     private func stopBedtime() {
         sleeping = false
-        guard let audio = bedtime else { updateSensors(); return }
+        guard let audio = bedtime else { updateNetworkWatch(); updateSensors(); return }
         bedtime = nil
         audio.stop()
         if !front && paired {
             if stayConnected { phoneAudio.stay(true) } else { session?.hangUp() }
         }
+        updateNetworkWatch()
         updateSensors()
     }
 
@@ -804,11 +979,11 @@ final class Wife: ObservableObject {
         if on { bedtime?.pausePlayback() } else { bedtime?.resumePlayback() }
     }
 
-    // ── a call ──
+    // ── 实时通话 ──
 
     func call() {
         guard let session else {
-            note = connected ? "实时通话需要无线连接，蓝牙可以发语音消息" : "还没连上电脑，连上了再打"
+            note = connected ? "实时通话需要无线连接，当前通道可发语音消息" : "还没连上电脑，连上了再打"
             connect()
             return
         }
@@ -840,6 +1015,7 @@ final class Wife: ObservableObject {
                 }
                 self.voice = voice
                 self.inCall = true
+                self.updateNetworkWatch()
                 self.updateSensors()
                 if self.cameraEnabled && self.hostAllows("camera") { self.cameraSampler.captureNow(trigger: "speech") }
                 session.message(["type": "call", "on": true, "near": self.near])
@@ -855,6 +1031,7 @@ final class Wife: ObservableObject {
         voice = nil
         inCall = false
         sleeping = false
+        updateNetworkWatch()
         updateSensors()
         if !front, let session {
             if stayConnected {
@@ -881,30 +1058,42 @@ final class Wife: ObservableObject {
             }
         }
         computerAudio.setEnabled(on)
-        updateBluetooth()
+        updateDedicatedLinks()
+        updateNetworkWatch()
         updateSensors()
         if on && session == nil { connect() }
     }
 
-    // ── his voiceprint, recorded on this phone ──
+    // ── 手机声纹录入上行 ──
 
     func enroll(_ recording: Data) {
         guard connected else {
+            enrollFailed = true
             enrolling = "还没连上电脑"
             return
         }
-        enrolling = "电脑正在记…"
+        clearingVoiceprint = false
+        enrollFailed = false
+        enrollingBusy = true
+        enrolling = "电脑正在核验并记录声纹…"
         if !send(["type": "enroll", "opus": Crypto.b64(recording)]) {
-            enrolling = "蓝牙正在传消息，稍后再试"
+            enrollingBusy = false
+            enrollFailed = true
+            enrolling = "通道正忙，请稍后再试"
         }
     }
 
-    func clearVoiceprint() { send(["type": "enroll", "clear": true]) }
+    func clearVoiceprint() {
+        clearingVoiceprint = true
+        enrollingBusy = true
+        _ = send(["type": "enroll", "clear": true])
+    }
 
-    // ── pairing ──
+    // ── 配对 ──
 
     func pair(_ qr: String) {
         setComputerAudio(false)
+        usb.stop()
         bluetooth.stop()
         note = "正在和电脑配对…"
         work.async {
@@ -917,10 +1106,10 @@ final class Wife: ObservableObject {
                     self.session?.hangUp()
                     self.connect()
                 }
-                self.updateBluetooth()
+                self.updateDedicatedLinks()
+                self.updateNetworkWatch()
                 self.updateSensors()
             }
         }
     }
-
 }

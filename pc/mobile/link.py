@@ -1,4 +1,4 @@
-"""The computer's UDP port 18766 (protocol.md): pairing, handshakes, sessions, and the DHT when it is chosen."""
+"""电脑端 UDP 18766 端口（protocol.md）：配对、握手、会话漫游，以及可选的对等 BT DHT 发布（零 STUN、零白嫖）。"""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from cryptography.exceptions import InvalidTag
 
+from . import bt_pan
 from .crypto import Seen, b64, day, dht_key, hk, link_key, open_sealed, seal, stamp, unb64, x25519_pair
 from .dht import BOOTSTRAP, Node
 from .net import PORT, addr, global_ipv6, lan_ipv4
@@ -27,7 +28,7 @@ class Pairing:
     private: object
     public: bytes
     until: float
-    answered: dict = field(default_factory=dict)       # phone key -> our reply, in case the reply got lost
+    answered: dict = field(default_factory=dict)       # 手机公钥 → 配对回包缓存（防止首个回包丢失）
 
 
 class _Port(asyncio.DatagramProtocol):
@@ -37,7 +38,7 @@ class _Port(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, address) -> None:
         self.link.received(data, address[:2])
 
-    def error_received(self, exc: Exception) -> None:      # Windows reports ICMP "port unreachable" here
+    def error_received(self, exc: Exception) -> None:      # Windows UDP 端口不可达 ICMP 回调忽略
         pass
 
 
@@ -57,18 +58,18 @@ class Link:
         self._last_here: dict | None = None
         self._published = 0.0
         self._tasks: list[asyncio.Task] = []
-        self._upkeep: asyncio.Task | None = None       # the DHT's, while that way of being found is on
+        self._upkeep: asyncio.Task | None = None
 
     @property
     def name(self) -> str:
         return self.store.settings.get("name") or socket.gethostname()
 
     async def start(self) -> None:
-        """Raises OSError when the port is taken (another copy of this program runs)."""
+        """绑定 IPv4/IPv6 UDP 端口；若端口已被另一实例占用则抛 OSError。"""
         loop = asyncio.get_running_loop()
         self._v4, _ = await loop.create_datagram_endpoint(lambda: _Port(self), local_addr=("0.0.0.0", self.port),
                                                           allow_broadcast=True)
-        self.port = self._v4.get_extra_info("sockname")[1]       # tests ask for port 0
+        self.port = self._v4.get_extra_info("sockname")[1]       # 单元测试可传 port=0
         try:
             sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -92,7 +93,10 @@ class Link:
     def send(self, data: bytes, address) -> None:
         port = self._v6 if ":" in address[0] else self._v4
         if port:
-            port.sendto(data, address)
+            try:
+                port.sendto(data, address)
+            except OSError:
+                pass
 
     def received(self, data: bytes, address) -> None:
         if data[:1] == b"d":
@@ -106,12 +110,13 @@ class Link:
             entry = self.sessions.get(data[2:6])
             if entry:
                 entry[0].received(data, address)
-        elif data == b"WSHOW" and address[0] == "127.0.0.1":     # a second copy asked us to show the window
+        elif data == b"WSHOW" and address[0] == "127.0.0.1":
             self.on_show()
 
-    # ── where this computer is ──
+    # ── 电脑当前可达地址 ──
     def here(self, *, nodes: bool = True) -> dict:
-        away = [addr(ip, self.port) for ip in global_ipv6()]
+        guard_bt_pan = bool(self.store.settings.get("bt_pan_guard", True))
+        away = [addr(ip, self.port) for ip in global_ipv6(exclude_bt_pan=guard_bt_pan)]
         if self.store.find == "dht" and self.dht and self.dht.external():
             away.append(addr(*self.dht.external()))
         here = {"type": "here", "name": self.name, "find": self.store.find,
@@ -121,8 +126,10 @@ class Link:
         return here
 
     async def _watch(self) -> None:
-        """Every 30 s: tell the phones connected when our address changed; keep the DHT entry fresh."""
+        """每 30 秒巡检地址变化、同步蓝牙热点防偷流设置，并在开启 DHT 时刷新地址记录。"""
         while True:
+            if "bt_pan_guard" in self.store.settings:
+                await asyncio.to_thread(bt_pan.sync_preference, self.store.settings.get("bt_pan_guard"))
             await self._follow_find()
             here = self.here(nodes=False)
             changed = here != self._last_here
@@ -137,8 +144,7 @@ class Link:
             await asyncio.sleep(30)
 
     async def _follow_find(self) -> None:
-        """Into the DHT when he chose to be found through it, out of it, its upkeep too, when he chose otherwise
-        (代码检查-1117: the upkeep went on asking the public DHT after he had turned it off)."""
+        """开启 DHT 时作为完整对等节点加入并维护路由表；切回其他方式时立即停止（代码检查-1117）。"""
         if self.store.find == "dht" and self.dht is None:
             self.dht = Node(self.send, cache=self.store.dht_file, local=self.local, bootstrap=self.bootstrap)
             self._upkeep = asyncio.create_task(self.dht.maintain())
@@ -152,23 +158,30 @@ class Link:
                 self._upkeep = None
 
     async def publish(self) -> None:
+        if not self.dht:
+            return
         here = self.here(nodes=False)
-        for device in list(self.store.devices.values()):
+        devices = list(self.store.devices.values())
+        any_stored = not devices
+        for device in devices:
             took = await self.dht.put(dht_key(device.key, day()), b"pc", seal(device.key, stamp(here), b"pc"))
             logger.info("在 BT 网络里更新了电脑的地址（%s，%d 个节点收下）", device.name, took)
-        self._published = time.time()
+            if took > 0:
+                any_stored = True
+        # 若休眠刚唤醒网络尚未通（0 个节点收下），保留 _published 为旧值以便下个 30s 周期立即补发，而不干等 1 小时
+        if any_stored:
+            self._published = time.time()
 
-    # ── pairing ──
+    # ── 配对 ──
     def begin_pairing(self) -> str:
-        """A new one-time code. The old one, if any, stops working; this one is never stored or shown again."""
+        """生成一次性配对二维码；旧配对码立刻作废，密钥绝不落盘。"""
         private, public = x25519_pair()
         self.pairing = Pairing(os.urandom(32), private, public, time.monotonic() + PAIRING_SECONDS)
         lan = ",".join(addr(ip, self.port) for ip in lan_ipv4())
         return f"wife://pair?v=1&pc={b64(public)}&s={b64(self.pairing.secret)}&n={quote(self.name)}&l={lan}"
 
     def end_pairing(self) -> None:
-        """The code is shown no more. One a phone has just used stays its minute, its secret gone already, to give
-        that phone its reply again if the first was lost (代码检查-1117: the window ended it as the phone paired)."""
+        """关闭配对码显示；刚配对成功的缓存回包保留 60 秒以防手机漏收（代码检查-1117）。"""
         if self.pairing is not None and self.pairing.answered and time.monotonic() <= self.pairing.until:
             return
         self.pairing = None
@@ -189,7 +202,7 @@ class Link:
         if not self._seen.fresh(request):
             return
         key = link_key(pairing.private, pairing.public, phone, pairing.secret, pc_side=True)
-        pairing.secret = pairing.private = None          # burned: this code can't pair anything else
+        pairing.secret = pairing.private = None
         pairing.until = time.monotonic() + 60
         device = self.store.add(os.urandom(8), str(request.get("name") or "手机")[:40], key)
         reply = head + seal(key, stamp({**self.here(), "type": "paired", "dev": b64(device.dev)}), head)
@@ -198,7 +211,7 @@ class Link:
         logger.info("配对了：%s", device.name)
         self.on_paired(device)
 
-    # ── handshakes ──
+    # ── 握手与外网重连 ──
     def _handshake(self, data: bytes, address) -> None:
         device = self.store.devices.get(data[3:11])
         if device is None:
@@ -212,7 +225,7 @@ class Link:
         if kind == "offer":
             entry = self.sessions.get(unb64(message.get("sid", "")))
             if entry and entry[1] is device and getattr(entry[0], "answer_id", None) == message.get("id"):
-                return self.send(entry[0].answer, address)          # the phone didn't get our answer
+                return self.send(entry[0].answer, address)
         if not self._seen.fresh(message):
             return
         if kind == "where":
@@ -228,7 +241,7 @@ class Link:
 
     def _answer(self, device: Device, offer: dict, head: bytes, address) -> None:
         for sid, (old, owner) in list(self.sessions.items()):
-            if owner is device:                       # it dialled again: the old session is gone
+            if owner is device:
                 old.close()
         sid, e_phone = unb64(offer["sid"]), unb64(offer["e"])
         private, e_pc = x25519_pair()

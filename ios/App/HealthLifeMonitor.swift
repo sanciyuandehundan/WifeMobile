@@ -12,6 +12,7 @@ final class HealthLifeMonitor {
     private static let dbUnit = HKUnit.decibelAWeightedSoundPressureLevel()
 
     var onHealth: (([String: Any]) -> Void)?
+    var onUnavailable: ((String) -> Void)?
 
     private let store = HKHealthStore()
     private var active = false
@@ -45,11 +46,17 @@ final class HealthLifeMonitor {
         guard HKHealthStore.isHealthDataAvailable() else { return }
         let readTypes = Self.readObjectTypes()
         guard !readTypes.isEmpty else { return }
-        store.requestAuthorization(toShare: nil, read: readTypes) { [weak self] granted, _ in
+        store.requestAuthorization(toShare: nil, read: readTypes) { [weak self] granted, error in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
-                self.authorized = granted
-                guard granted else { return }
+                self.authorized = granted && error == nil
+                guard self.authorized else {
+                    if error != nil {
+                        self.stop()
+                        self.onUnavailable?("当前签名未包含 HealthKit 权限，已自动关闭健康作息读取")
+                    }
+                    return
+                }
                 self.installObserversAndTimer()
                 self.refreshNow()
             }
@@ -361,6 +368,7 @@ final class HealthLifeMonitor {
                 let endedAgo = now.timeIntervalSince(workout.endDate)
                 if endedAgo < 0 || endedAgo > 1800 { continue }
                 if let ownBundle, workout.sourceRevision.source.bundleIdentifier == ownBundle { continue }
+                if workout.sourceRevision.productType?.lowercased().contains("watch") == true { continue }
 
                 var block: [String: Any] = [
                     "uuid": uuid,

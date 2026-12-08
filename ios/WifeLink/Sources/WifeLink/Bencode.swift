@@ -1,7 +1,9 @@
 import Foundation
 
-/// Bencode as the BitTorrent DHT speaks it. Dict keys are bytes and sort as bytes.
+/// BitTorrent DHT 使用的 Bencode 编解码：字典键按字节序排列，带最大嵌套深度与闭合校验防畸形包崩溃（audit-1117）。
 public indirect enum Ben: Equatable {
+    public static let maxDepth = 32
+
     case int(Int64)
     case bytes(Data)
     case list([Ben])
@@ -9,7 +11,7 @@ public indirect enum Ben: Equatable {
 
     public static func text(_ s: String) -> Ben { .bytes(Data(s.utf8)) }
 
-    /// A dict written with string keys.
+    /// 使用字符串键构造 Bencode 字典。
     public static func keyed(_ items: [String: Ben]) -> Ben {
         .dict(Dictionary(uniqueKeysWithValues: items.map { (Data($0.key.utf8), $0.value) }))
     }
@@ -39,15 +41,15 @@ public indirect enum Ben: Equatable {
     public static func decode(_ data: Data) -> Ben? {
         let bytes = [UInt8](data)
         var i = 0
-        guard let value = read(bytes, &i), i == bytes.count else { return nil }
+        guard let value = read(bytes, &i, depth: 0), i == bytes.count else { return nil }
         return value
     }
 
-    private static func read(_ b: [UInt8], _ i: inout Int) -> Ben? {
-        guard i < b.count else { return nil }
+    private static func read(_ b: [UInt8], _ i: inout Int, depth: Int) -> Ben? {
+        guard depth < maxDepth, i < b.count else { return nil }
         switch b[i] {
         case UInt8(ascii: "i"):
-            guard let end = b[i...].firstIndex(of: UInt8(ascii: "e")),
+            guard let end = b[i...].firstIndex(of: UInt8(ascii: "e")), end > i + 1,
                   let v = Int64(String(decoding: b[(i + 1)..<end], as: UTF8.self)) else { return nil }
             i = end + 1
             return .int(v)
@@ -55,23 +57,27 @@ public indirect enum Ben: Equatable {
             i += 1
             var items: [Ben] = []
             while i < b.count, b[i] != UInt8(ascii: "e") {
-                guard let item = read(b, &i) else { return nil }
+                guard let item = read(b, &i, depth: depth + 1) else { return nil }
                 items.append(item)
             }
+            guard i < b.count, b[i] == UInt8(ascii: "e") else { return nil }
             i += 1
             return .list(items)
         case UInt8(ascii: "d"):
             i += 1
             var items: [Data: Ben] = [:]
             while i < b.count, b[i] != UInt8(ascii: "e") {
-                guard case .bytes(let key)? = read(b, &i), let item = read(b, &i) else { return nil }
+                guard case .bytes(let key)? = read(b, &i, depth: depth + 1),
+                      let item = read(b, &i, depth: depth + 1) else { return nil }
                 items[key] = item
             }
+            guard i < b.count, b[i] == UInt8(ascii: "e") else { return nil }
             i += 1
             return .dict(items)
         case UInt8(ascii: "0")...UInt8(ascii: "9"):
             guard let colon = b[i...].firstIndex(of: UInt8(ascii: ":")),
-                  let n = Int(String(decoding: b[i..<colon], as: UTF8.self)), n <= b.count - colon - 1 else { return nil }
+                  let n = Int(String(decoding: b[i..<colon], as: UTF8.self)),
+                  n >= 0, n <= b.count - colon - 1 else { return nil }
             i = colon + 1 + n
             return .bytes(Data(b[(colon + 1)..<i]))
         default:

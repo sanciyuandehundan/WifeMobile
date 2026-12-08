@@ -55,11 +55,10 @@ final class ComputerAudio: ObservableObject {
     private var incoming: [(Data, Session)] = []
     private var draining = false
 
-    init(vault: Vault, ble: RelayBLE) {
-        usb = RelayUSB(vault: vault)
+    init(usb: RelayUSB, ble: RelayBLE) {
+        self.usb = usb
         self.ble = ble
         usb.record = { [weak self] in self?.receive($0, via: .usb) }
-        usb.disconnected = { [weak self] in self?.lost(.usb) }
         ble.record = { [weak self] in self?.receive($0, via: .bluetooth) }
         mixer.report = { [weak self] stream, sample, whole, final in
             if final { DispatchQueue.main.async { [weak self] in self?.voiceEnded() } }
@@ -77,7 +76,7 @@ final class ComputerAudio: ObservableObject {
             [weak self] note in
             guard let self, self.enabled else { return }
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            self.interrupted = type == AVAudioSession.InterruptionType.began.rawValue
+            self.interrupted = type == AVAudioSessionInterruptionType.began.rawValue
             if self.interrupted { self.pause("系统打断，已暂停") }
             else { self.prepare() }
         }
@@ -89,16 +88,15 @@ final class ComputerAudio: ObservableObject {
         if !on {
             session?.message(["type": "relay", "on": false])
             pause("没开")
-            offered.values.filter { $0.via != .bluetooth }.forEach { send($0, "bye") }
-            offered = offered.filter { $0.key == .bluetooth }
+            offered.values.filter { $0.via == .wireless }.forEach { send($0, "bye") }
+            offered = offered.filter { $0.key != .wireless }
             timer?.cancel()
             timer = nil
-            usb.stop()
             wantsBed = false
             return
         }
         status = "等电脑连接"
-        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用蓝牙或无线" }
+        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用无线或蓝牙" }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -117,6 +115,7 @@ final class ComputerAudio: ObservableObject {
         lastListen = -100
     }
 
+    func usbEnded() { lost(.usb) }
     func bluetoothEnded() { lost(.bluetooth) }
 
     func enqueue(_ bytes: Data, session: Session) {
@@ -177,8 +176,9 @@ final class ComputerAudio: ObservableObject {
         send(active, "sleep", info: ["on": wantsBed])
     }
 
-    func parkForRecording() -> (PhoneAudio.Mode, () -> Void) {
-        let mode: PhoneAudio.Mode = PhoneAudio.shared.stereoHeadphones ? .bedRecord : .record
+    func parkForRecording(voiceprint: Bool = false) -> (PhoneAudio.Mode, () -> Void) {
+        // 录声纹时统一走带语音处理的 .record，确保声学特征与电话通话完全一致；日常躺床中转发消息仍保持 .bedRecord 不打断立体声路由
+        let mode: PhoneAudio.Mode = (!voiceprint && PhoneAudio.shared.stereoHeadphones) ? .bedRecord : .record
         recording = true
         pause("按住说话，松手恢复耳机")
         return (mode, { [weak self] in
@@ -252,7 +252,7 @@ final class ComputerAudio: ObservableObject {
         let data = JSON.data(info.merging(["action": action]) { _, new in new })
         let record = RelayRecord(.control, route: to.token, stream: stream, sample: sample, payload: data)
         switch to.via {
-        case .usb: usb.send(record)
+        case .usb: usb.send(record, reliable: true)
         case .bluetooth: ble.send(record)
         case .wireless:
             if action == "played" || action == "sleep" {
@@ -285,7 +285,10 @@ final class ComputerAudio: ObservableObject {
         guard offered[via] == path else { return }
         switch action {
         case "active":
-            guard mixer.running, (active?.via.rawValue ?? -1) <= via.rawValue else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            // 高优先级在线时严格选高优先级（USB > Wi-Fi/蓝牙PAN > BLE）；若高优先级已超 1.2s 无脉冲（如刚拔线），立即允许无缝降级接管
+            let currentPriority = (active != nil && now - lastPulse <= 1.2) ? active!.via.rawValue : -1
+            guard mixer.running, currentPriority <= via.rawValue else { return }
             if active == path && record.stream < mediaStream { return }
             if active != path || record.stream != mediaStream {
                 clear()
@@ -296,7 +299,7 @@ final class ComputerAudio: ObservableObject {
                 status = via.label + " · 中转中"
                 if wantsBed { send(path, "sleep", info: ["on": true]) }
             }
-            lastPulse = ProcessInfo.processInfo.systemUptime
+            lastPulse = now
         case "inactive", "error":
             if active == path { clear() }
             if active == nil { status = (body["note"] as? String) ?? "等电脑连接" }

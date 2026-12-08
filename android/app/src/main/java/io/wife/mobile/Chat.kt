@@ -80,11 +80,16 @@ class Chat(private val folder: File) {
 
     @Synchronized fun has(id: String) = list.any { it.id == id }
 
+    private fun safeFile(id: String, ext: String): File {
+        val safe = id.replace('/', '_').replace('\\', '_').replace("..", "_").take(96).ifEmpty { "unknown" }
+        return File(folder, "$safe.$ext")
+    }
+
     @Synchronized
     fun add(item: Item, voice: ByteArray? = null, photo: ByteArray? = null): Item {
         folder.mkdirs()
-        voice?.let { File(folder, "${item.id}.opus").writeBytes(it) }
-        photo?.let { File(folder, "${item.id}.jpg").writeBytes(it) }
+        voice?.let { safeFile(item.id, "opus").writeBytes(it) }
+        photo?.let { safeFile(item.id, "jpg").writeBytes(it) }
         val previous = list.lastOrNull()
         val appended = if (previous != null && item.t <= previous.t) item.copy(t = previous.t + 1) else item
         list += appended
@@ -96,13 +101,13 @@ class Chat(private val folder: File) {
     fun update(id: String, voice: ByteArray? = null, change: (Item) -> Item) {
         val at = list.indexOfFirst { it.id == id }
         if (at < 0) return
-        voice?.let { File(folder, "$id.opus").writeBytes(it) }
+        voice?.let { safeFile(id, "opus").writeBytes(it) }
         list[at] = change(list[at])
         save()
     }
 
-    fun voice(id: String): ByteArray? = File(folder, "$id.opus").takeIf { it.exists() }?.readBytes()
-    fun photo(id: String): ByteArray? = File(folder, "$id.jpg").takeIf { it.exists() }?.readBytes()
+    fun voice(id: String): ByteArray? = safeFile(id, "opus").takeIf { it.exists() }?.readBytes()
+    fun photo(id: String): ByteArray? = safeFile(id, "jpg").takeIf { it.exists() }?.readBytes()
 
     private fun save() {
         val file = File(folder, "chat.json.new")

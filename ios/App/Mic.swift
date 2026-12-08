@@ -1,13 +1,13 @@
 import AVFoundation
 import Copus
 
-/// His voice the way protocol.md has it, from whatever the microphone gives: 16 kHz mono Opus, 20 ms frames.
+/// 16 kHz 单声道 20 ms 帧 Opus 麦克风编码器（protocol.md 声音编码）。
 final class MicEncoder {
     private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
     private let encoder: OpaquePointer
     private var converter: AVAudioConverter?
     private var pending: [Int16] = []
-    private(set) var level: Float = 0                  // how loud the last buffer was, 0…1 (for the screen)
+    private(set) var level: Float = 0
 
     struct Problem: LocalizedError {
         let errorDescription: String?
@@ -20,7 +20,6 @@ final class MicEncoder {
 
     deinit { opus_encoder_destroy(encoder) }
 
-    /// The microphone's format now (a Bluetooth headset records at a different rate).
     func reset(_ input: AVAudioFormat) throws {
         guard input.sampleRate > 0, let converter = AVAudioConverter(from: input, to: format) else {
             throw Problem(errorDescription: "麦克风的格式转不过来（\(input)）")
@@ -29,7 +28,6 @@ final class MicEncoder {
         pending = []
     }
 
-    /// One buffer from the microphone → the whole frames it completes.
     func encode(_ buffer: AVAudioPCMBuffer) -> [Data] {
         guard let converter else { return [] }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 64
@@ -60,12 +58,12 @@ final class MicEncoder {
     }
 }
 
-/// Records a voice message, or a sentence for his voiceprint, the way a call hears him (iOS's voice processing on),
-/// so the computer's voiceprint check hears the same voice in all three.
+/// 录制语音消息或手机声纹样本；声纹录入模式（`voiceprint == true`）强制对齐通话的语音处理链路，确保宿主声纹核验特征一致。
 final class Recorder: ObservableObject {
     @Published private(set) var recording = false
     @Published private(set) var level: Float = 0
     @Published private(set) var started = Date()
+    private let voiceprint: Bool
     private let audio = PhoneAudio.shared
     private var mode: PhoneAudio.Mode?
     private var resume: (() -> Void)?
@@ -73,8 +71,12 @@ final class Recorder: ObservableObject {
     private var frames: [Data] = []
     private let lock = NSLock()
 
+    init(voiceprint: Bool = false) {
+        self.voiceprint = voiceprint
+    }
+
     func start() throws {
-        let (mode, resume) = try audio.beforeRecording()
+        let (mode, resume) = try audio.beforeRecording(voiceprint)
         var started = false
         var claimed = false
         var tapped = false
@@ -89,7 +91,7 @@ final class Recorder: ObservableObject {
         try audio.claim(mode)
         claimed = true
         if mode == .record { try engine.inputNode.setVoiceProcessingEnabled(true) }
-        _ = engine.mainMixerNode                          // the voice processor runs with its output side on
+        _ = engine.mainMixerNode
         let input = engine.inputNode.outputFormat(forBus: 0)
         try mic.reset(input)
         lock.lock()
@@ -114,7 +116,6 @@ final class Recorder: ObservableObject {
         recording = true
     }
 
-    /// What was recorded: (frames packed as in a message, ms).
     func stop() -> (Data, Int) {
         if let mode {
             audio.engine.inputNode.removeTap(onBus: 0)
@@ -133,7 +134,7 @@ final class Recorder: ObservableObject {
     }
 }
 
-/// Plays one voice message at a time: his recorded at 16 kHz, hers at 48 kHz.
+/// 语音消息播放器（他的录音 16 kHz，她的语音 48 kHz）。
 final class Player: ObservableObject {
     @Published private(set) var playing: String?
     var finished: () -> Void = {}

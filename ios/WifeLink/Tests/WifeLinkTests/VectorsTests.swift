@@ -1,8 +1,9 @@
 import CryptoKit
+import simd
 import XCTest
 @testable import WifeLink
 
-/// The iPhone must produce the same bytes as the computer (pc/tests/vectors.json, made by pc/tests/vectors.py).
+/// iPhone 与电脑协议测试向量核对（pc/tests/vectors.json），以及 Bencode 边界加固与路线 1/路线 2 房间锚点数学单测。
 final class VectorsTests: XCTestCase {
     private let v: [String: [String: Any]] = {
         var root = URL(fileURLWithPath: #filePath)
@@ -65,7 +66,7 @@ final class VectorsTests: XCTestCase {
         let computer = Session(send: { _, _ in }, sid: hex("session", "sid"), sendKey: toPhone, recvKey: toPc, address: there)
         computer.onMessage = { heard.append($0["text"] as! String) }
         computer.received(sent[0], from: there)
-        computer.received(sent[0], from: there)            // replayed: ignored
+        computer.received(sent[0], from: there)            // 重放包被忽略
         XCTAssertEqual(heard, ["你好"])
     }
 
@@ -78,20 +79,46 @@ final class VectorsTests: XCTestCase {
         var heard: [String] = []
         let phone = Session(send: { _, _ in }, sid: sid, sendKey: two, recvKey: one, address: there)
         phone.onMessage = { heard.append($0["card"] as! String) }
-        sent.reversed().forEach { phone.received($0, from: there) }     // out of order on the way
+        sent.reversed().forEach { phone.received($0, from: there) }
         XCTAssertGreaterThan(sent.count, 10)
         XCTAssertEqual(heard, [card])
     }
 
-    func testBencodeLikeTheComputer() {
+    func testBencodeLikeTheComputerAndRejectsMalformedInput() {
         let encoded = Ben.keyed(["t": .text("aa"), "y": .text("q"), "q": .text("ping"), "a": .keyed(["id": .text("abc")])]).encoded()
         XCTAssertEqual(hex(encoded), v["bencode"]!["encoded"] as? String)
         XCTAssertEqual(Ben.decode(encoded)?["a"]?["id"]?.data, Data("abc".utf8))
+        XCTAssertNil(Ben.decode(Data("li1e".utf8)))
+        XCTAssertNil(Ben.decode(Data("d1:ai1e".utf8)))
+        let deep = Data(repeating: UInt8(ascii: "l"), count: 64) + Data(repeating: UInt8(ascii: "e"), count: 64)
+        XCTAssertNil(Ben.decode(deep))
+    }
+
+    func testWorldAnchorRoute1AndRoute2ARKit6DoFTransform() {
+        var anchor = WorldAnchor()
+        let head = simd_quatf(angle: 0.4, axis: SIMD3<Float>(0, 1, 0))
+        anchor.anchorRoom(headYaw: WorldAnchor.horizontalYaw(head), phoneWorldYaw: 1.0)
+        let route1 = anchor.pose(head: head)
+        XCTAssertFalse(route1.is6DoF)
+        XCTAssertEqual(route1.position, .zero)
+        XCTAssertEqual(WorldAnchor.horizontalYaw(route1.orientation), 0, accuracy: 1e-4)
+
+        var origin = matrix_identity_float4x4
+        origin.columns.3 = SIMD4<Float>(1.0, 0.8, -2.0, 1.0)
+        var camera = matrix_identity_float4x4
+        camera.columns.3 = SIMD4<Float>(1.5, 1.2, -1.7, 1.0)
+        let route2 = WorldAnchor.roomPoseFromARKit(cameraTransform: camera, anchorTransform: origin,
+                                                   headphoneOrientation: route1.orientation)
+        XCTAssertTrue(route2.is6DoF)
+        XCTAssertEqual(route2.position.x, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(route2.position.y, 0.4, accuracy: 1e-5)
+        XCTAssertEqual(route2.position.z, 0.3, accuracy: 1e-5)
     }
 
     func testAddressesReadLikeProtocolMd() {
         XCTAssertEqual(Endpoint("[2001:db8::1]:18766"), Endpoint(host: "2001:db8::1", port: 18766))
         XCTAssertEqual(Endpoint("192.168.5.2:18766")?.description, "192.168.5.2:18766")
+        XCTAssertTrue(Endpoint("172.20.10.2:18766")?.isBluetoothPan == true)
         XCTAssertNil(Endpoint("no-port"))
     }
 }

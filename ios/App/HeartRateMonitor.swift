@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreBluetooth
 import Foundation
 import HealthKit
@@ -13,8 +14,8 @@ struct HeartRateReading {
     let tsMs: Int64
 }
 
-/// Heart rate monitor: uses HealthKit (lightweight .mindAndBody HKWorkoutSession on iOS 26+ to wake AirPods Pro 3,
-/// always discarded on stop so Activity rings stay clean) with a standard BLE Heart Rate (0x180D) fallback.
+/// 纯 iPhone + AirPods Pro 3 心率监控（零 Apple Watch）：仅在检测到蓝牙耳机连接时按需开启 iOS 26+ .mindAndBody HKWorkoutSession 唤醒耳机光学心率，
+/// 摘下耳机或停止时立即结束并丢弃会话（不污染健身圆环），并附标准 BLE 0x180D 心率广播回退。
 final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private static let hrServiceUUID = CBUUID(string: "180D")
     private static let hrCharUUID = CBUUID(string: "2A37")
@@ -24,8 +25,10 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     private let store = HKHealthStore()
     private var active = false
+    private var authorizedHRType: HKQuantityType?
     private var query: HKAnchoredObjectQuery?
     private var workoutDriver: AnyObject?
+    private var routeObserver: NSObjectProtocol?
     private var healthKitGotSample = false
     private var fallbackTimer: DispatchWorkItem?
 
@@ -54,10 +57,10 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         }
         let read: Set<HKObjectType> = [hrType]
         let share: Set<HKSampleType> = [HKObjectType.workoutType()]
-        store.requestAuthorization(toShare: share, read: read) { [weak self] granted, _ in
+        store.requestAuthorization(toShare: share, read: read) { [weak self] granted, error in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
-                if granted {
+                if granted && error == nil {
                     self.startHealthKit(hrType: hrType)
                     self.scheduleBLEFallback()
                 } else {
@@ -69,8 +72,13 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     func stop() {
         active = false
+        authorizedHRType = nil
         fallbackTimer?.cancel()
         fallbackTimer = nil
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+            self.routeObserver = nil
+        }
         if let query {
             store.stop(query)
             self.query = nil
@@ -84,9 +92,10 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         lastSentBpm = nil
     }
 
-    // MARK: - HealthKit
+    // MARK: - HealthKit（仅纯 iPhone + AirPods Pro 3）
 
     private func startHealthKit(hrType: HKQuantityType) {
+        authorizedHRType = hrType
         let predicate = HKQuery.predicateForSamples(withStart: Date(), end: nil, options: .strictStartDate)
         let anchored = HKAnchoredObjectQuery(type: hrType, predicate: predicate, anchor: nil, limit: HKObjectQueryNoLimit) {
             [weak self] _, samples, _, _, _ in
@@ -98,7 +107,26 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         query = anchored
         store.execute(anchored)
 
-        if #available(iOS 26.0, *) {
+        if routeObserver == nil {
+            routeObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.syncWorkoutDriverWithHeadphones()
+            }
+        }
+        syncWorkoutDriverWithHeadphones()
+    }
+
+    private func syncWorkoutDriverWithHeadphones() {
+        guard active, let hrType = authorizedHRType else {
+            stopWorkoutDriver()
+            return
+        }
+        guard PhoneAudio.shared.hasBluetoothHeadphones else {
+            stopWorkoutDriver()
+            return
+        }
+        if #available(iOS 26.0, *), workoutDriver == nil {
             let driver = WorkoutDriver(store: store, hrType: hrType) { [weak self] bpm, tsMs in
                 DispatchQueue.main.async {
                     guard let self, self.active else { return }
@@ -120,7 +148,12 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private func consume(samples: [HKSample]?) {
-        guard let quantities = samples as? [HKQuantitySample], let latest = quantities.last else { return }
+        guard let quantities = samples as? [HKQuantitySample] else { return }
+        // 严格过滤任何可能残留在健康库中的历史/外部 watch 样本，仅接纳纯 iPhone / AirPods Pro 3 数据
+        guard let latest = quantities.last(where: { sample in
+            let hint = ((sample.device?.name ?? "") + " " + (sample.sourceRevision.productType ?? "")).lowercased()
+            return !hint.contains("watch")
+        }) else { return }
         let bpm = latest.quantity.doubleValue(for: Self.bpmUnit)
         let deviceHint = (latest.device?.name ?? latest.sourceRevision.productType ?? "").lowercased()
         let source = deviceHint.contains("airpods") ? "airpods_healthkit" : "healthkit"
@@ -133,7 +166,7 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         }
     }
 
-    // MARK: - BLE 0x180D Fallback
+    // MARK: - BLE 0x180D 回退
 
     private func scheduleBLEFallback() {
         fallbackTimer?.cancel()
@@ -225,7 +258,7 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         ingest(bpm: rawBpm, source: "ble_hrm", quality: quality, tsMs: Crypto.now())
     }
 
-    // MARK: - Baseline, Trend & Debounce (15 s or |delta| >= 8 bpm)
+    // MARK: - 基线、趋势与节流（15 秒或 |delta| >= 8 bpm）
 
     private func ingest(bpm raw: Double, source: String, quality: String, tsMs: Int64) {
         guard (30.0...240.0).contains(raw) else { return }
@@ -301,12 +334,18 @@ private final class WorkoutDriver: NSObject, HKWorkoutSessionDelegate, HKLiveWor
     }
 
     func stop() {
-        builder?.discardWorkout()
-        session?.end()
+        let activeSession = session
+        let activeBuilder = builder
         builder?.delegate = nil
         session?.delegate = nil
         builder = nil
         session = nil
+        activeSession?.end()
+        if let activeBuilder {
+            activeBuilder.endCollection(withEnd: Date()) { _, _ in
+                activeBuilder.discardWorkout()
+            }
+        }
     }
 
     func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState,

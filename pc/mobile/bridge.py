@@ -1,4 +1,4 @@
-"""Runs the Link on its own asyncio thread and lets the Qt window talk to it."""
+"""在独立 asyncio 线程上运行 Link 与 Her，并与桌面端 Qt 设置窗口桥接。"""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from . import bt_pan
 from .her import Her
 from .link import Link
 from .store import Store
@@ -32,10 +33,10 @@ class Bridge(QObject):
         self.loop = asyncio.new_event_loop()
         self.link = Link(self.store, on_session=self._connected, on_ended=self._ended,
                          on_paired=self._paired, on_show=self.show.emit, on_here=self._here_changed)
-        self.her: Her | None = None                # made on the link's thread, which it runs on
+        self.her: Her | None = None
 
     def start(self) -> None:
-        """Raises OSError when another copy already holds the port."""
+        """启动网络线程；若端口已被另一进程占用则抛 OSError。"""
         ready = concurrent.futures.Future()
 
         def run() -> None:
@@ -53,9 +54,21 @@ class Bridge(QObject):
         ready.result(10)
         if not self.binding.is_file():
             threading.Thread(target=self._bind, daemon=True).start()
+        threading.Thread(target=self._init_pan_state, name="bt-pan-init", daemon=True).start()
+
+    def _init_pan_state(self) -> None:
+        st = bt_pan.sync_preference(self.store.settings.get("bt_pan_guard"))
+        if st.available:
+            self.sync_pan_state(st.protected)
+
+    def sync_pan_state(self, protected: bool | None) -> None:
+        def apply() -> None:
+            if self.her is not None and self.her.bt_pan_protected != protected:
+                self.her.bt_pan_protected = protected
+                self.her._tell_all(self.her._state())
+        self.loop.call_soon_threadsafe(apply)
 
     def _bind(self) -> None:
-        """WifeMobile sits next to WifeBody: register with Wife once, so her add-on page lists it."""
         wife = self.root.parent.parent / "WifeBody"
         if (wife / "wife_manager.py").is_file():
             from wife_addon.binding import bind
@@ -77,7 +90,7 @@ class Bridge(QObject):
         self.loop.call_soon_threadsafe(self.loop.stop)
 
     def run(self, function, *args):
-        """Call ``function`` on the link's thread and wait for its result."""
+        """在网络线程执行 ``function`` 并等待结果。"""
         future = concurrent.futures.Future()
 
         def call() -> None:
@@ -89,7 +102,7 @@ class Bridge(QObject):
         self.loop.call_soon_threadsafe(call)
         return future.result(5)
 
-    # ── phones (link thread) ──
+    # ── 手机连接列表（网络线程） ──
     def _connected(self, session, device) -> None:
         self.her.connected(session, device)
         self.changed.emit()
@@ -103,15 +116,21 @@ class Bridge(QObject):
             self.her.here_changed(message)
 
     def phones(self) -> list[tuple[str, str]]:
-        """(name, what it is doing) for each phone connected now."""
+        """返回当前已连接手机的 ``(名称, 连接状态说明)``。"""
         def phones() -> list[tuple[str, str]]:
             her, out = self.her, []
             active = her.relay.active
             for phone in her.phones.values():
                 if not phone.connected:
                     continue
-                via = "无线与蓝牙" if phone.wireless and phone.ble_connected else "无线" if phone.wireless else "蓝牙"
-                doing = via + "连着"
+                parts = []
+                if phone.usb_connected:
+                    parts.append("USB")
+                if phone.wireless:
+                    parts.append("无线")
+                if phone.ble_connected:
+                    parts.append("蓝牙")
+                doing = "与".join(parts) + "连着"
                 if active is not None and active.wire.device is phone.device:
                     doing += "，" + {"usb": "USB", "wireless": "无线", "bluetooth": "蓝牙"}[active.kind] + "音频中转中"
                 elif her.call is not None and her.call.phone is phone:
@@ -120,7 +139,7 @@ class Bridge(QObject):
             return out
         return self.run(phones)
 
-    # ── settings ──
+    # ── 设置与配对管理 ──
     def _paired(self, device) -> None:
         if self.her is not None:
             self.her.paired(device)
@@ -131,7 +150,7 @@ class Bridge(QObject):
             for session, device in list(self.link.sessions.values()):
                 if device.dev == dev:
                     session.hang_up()
-            if dev in self.store.devices:           # connected or not, it has an outbox here
+            if dev in self.store.devices:
                 self.her.forget(self.store.devices[dev])
             self.store.forget(dev)
         self.run(forget)

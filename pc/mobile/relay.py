@@ -1,4 +1,4 @@
-"""One selected iPhone playback route. An authenticated connection is only a candidate until the iPhone is ready."""
+"""iPhone 播放与有线/蓝牙消息路由仲裁：严格执行优先级 USB > Wi-Fi/蓝牙PAN > BLE。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,7 @@ from cryptography.exceptions import InvalidTag
 from wife_addon import WifeError
 
 from . import ble, relay_capture, usbmux
+from .net import BT_PAN_IPV4
 from .relay_wire import (BED, BLE_MEDIA_20MS_SIZE, CONTROL, HEADER, MEDIA, MESSAGE, SCRIPT, WIFE, WIFE_STEREO,
                          BLE, Opus, USB, fields, metadata, record)
 
@@ -110,10 +111,11 @@ class PCM:
 
 class Relay:
     def __init__(self, devices, settings, request, result, *, open_capture=relay_capture.capture,
-                 on_bluetooth=lambda wire, on: None, on_message=lambda wire, message: None):
+                 on_usb=lambda wire, on: None, on_bluetooth=lambda wire, on: None,
+                 on_message=lambda wire, message: None):
         self.devices, self.settings, self.request, self.result = devices, settings, request, result
         self.open_capture = open_capture
-        self.on_bluetooth, self.on_message = on_bluetooth, on_message
+        self.on_usb, self.on_bluetooth, self.on_message = on_usb, on_bluetooth, on_message
         self.paths = []
         self.active = None
         self.streams = {}
@@ -144,12 +146,16 @@ class Relay:
         if path in self.paths:
             self.paths.remove(path)
             if path.chat:
-                self.on_bluetooth(path.wire, False)
+                if path.usb:
+                    self.on_usb(path.wire, False)
+                else:
+                    self.on_bluetooth(path.wire, False)
             self.changed.set()
 
     async def _usb(self):
+        """插线即探测配对 iPhone：既支持零延迟聊天控制（无需先选播放设备），也可随时零切换开销接管音频中转。"""
         while True:
-            if self.settings.get("relay_endpoint") and self.devices():
+            if self.devices() and (self.settings.get("relay_endpoint") or self.on_usb is not None):
                 try:
                     ids = await asyncio.wait_for(usbmux.devices(), 1)
                 except (OSError, EOFError, asyncio.TimeoutError):
@@ -160,9 +166,12 @@ class Relay:
                         reader, writer = await asyncio.wait_for(usbmux.connect(device), 1)
                         wire = await asyncio.wait_for(USB.authenticate(reader, writer, self.devices()), 2)
                         path = self._new_path(wire, "usb")
-                        path.control("offer")
+                        path.chat = wire.session
+                        path.control("offer", **({"messages": True} if wire.session else {}))
+                        if wire.session:
+                            self.on_usb(wire, True)
                         while path in self.paths:
-                            data = await asyncio.wait_for(wire.receive(), 3)
+                            data = await asyncio.wait_for(wire.receive(), 8 if wire.session else 3)
                             self._receive(path, data)
                     except (OSError, EOFError, asyncio.TimeoutError, ValueError, InvalidTag, KeyError):
                         pass
@@ -324,9 +333,36 @@ class Relay:
             except asyncio.TimeoutError:
                 pass
 
+    @staticmethod
+    def _network_kind(path: Path) -> str:
+        if path.usb:
+            return "usb"
+        if path.bluetooth:
+            return "bluetooth"
+        session = getattr(path.wire, "session", None)
+        addr = getattr(session, "addr", None)
+        if isinstance(addr, tuple) and addr:
+            try:
+                ip = ipaddress.ip_address(str(addr[0]).split("%")[0])
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                    ip = ip.ipv4_mapped
+                if ip.version == 4 and ip in BT_PAN_IPV4:
+                    return "bt_pan"
+                if ip.version == 6 and ip.is_global:
+                    return "cellular"
+            except ValueError:
+                pass
+        return "wifi"
+
     async def _lease(self, path, on):
-        state = await self.request("mobile.relay", {"route": str(path.route), "phone": path.wire.device.dev.hex(),
-                                                   "ready": on})
+        network = self._network_kind(path)
+        state = await self.request("mobile.relay", {
+            "route": str(path.route),
+            "phone": path.wire.device.dev.hex(),
+            "ready": on,
+            "network": network,
+            "metered": network == "cellular",
+        })
         if on and not state.get("ready"):
             raise OSError("电脑上的 Wife 没能切换输出")
 
@@ -349,7 +385,7 @@ class Relay:
                 try:
                     await self._lease(old, False)
                 except (OSError, TimeoutError, WifeError):
-                    pass               # the host lease expires even if its add-on connection just went away
+                    pass
         if wanted is None:
             return
         self.active = wanted
@@ -380,7 +416,6 @@ class Relay:
             blocks = path.media_ms // 10
             opus = None if path.raw_pcm else Opus(2, bluetooth=path.bluetooth, frame_ms=path.media_ms)
             for sample in itertools.count(0, relay_capture.FRAME * blocks):
-                # WASAPI loopback may stop producing blocks on a quiet endpoint without closing it.
                 pcm = await process.stdout.readexactly(relay_capture.BYTES * blocks)
                 if not path.send(MEDIA, path.media, sample=sample, payload=opus.encode(pcm) if opus else pcm):
                     break

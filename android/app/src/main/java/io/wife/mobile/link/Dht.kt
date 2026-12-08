@@ -39,7 +39,8 @@ class Dht(private val send: (ByteArray, InetSocketAddress) -> Unit) {
         pending.remove(tid)
         val body = message?.get("r") as? Map<*, *> ?: return null
         val nodeId = body["id"] as? ByteArray ?: return null
-        if (nodeId.size == 20) nodes["${to.address.hostAddress}:${to.port}"] = nodeId
+        if (nodeId.size != 20) return null
+        nodes["${to.address.hostAddress}:${to.port}"] = nodeId
         return body
     }
 

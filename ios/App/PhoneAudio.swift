@@ -1,13 +1,13 @@
 import AVFoundation
 
-/// All graph and session changes run on the main queue; only the current owner can configure the hardware.
+/// 统一管理 iOS 音频会话与后台静音保活（均在主队列串行切换，杜绝多处争抢硬件会话）。
 final class PhoneAudio {
     static let shared = PhoneAudio()
     enum Mode { case stay, message, bedtime, call, record, bedRecord, relay }
     let engine = AVAudioEngine()
     let session = AVAudioSession.sharedInstance()
     private(set) var mode: Mode?
-    var beforeRecording: () throws -> (Mode, () -> Void) = { (.record, {}) }
+    var beforeRecording: (_ voiceprint: Bool) throws -> (Mode, () -> Void) = { _ in (.record, {}) }
     private var stayWanted = false
     private var silent: AVAudioSourceNode?
 
@@ -19,18 +19,53 @@ final class PhoneAudio {
         center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) {
             [weak self] note in
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            if type == AVAudioSession.InterruptionType.ended.rawValue { self?.resumeStay() }
+            if type == AVAudioSession.InterruptionType.ended.rawValue {
+                self?.resumeStay(retryOnFail: true)
+            }
+        }
+        center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) {
+            [weak self] note in
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                DispatchQueue.main.async { self?.resumeStay() }
+            }
+        }
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) {
+            [weak self] _ in
+            guard let self else { return }
+            self.silent = nil
+            self.mode = nil
+            self.startStay()
         }
     }
 
-    private func resumeStay() {
+    private func resumeStay(retryOnFail: Bool = false) {
+        guard stayWanted else { return }
+        if mode == nil {
+            startStay()
+            return
+        }
         guard mode == .stay, !engine.isRunning else { return }
-        try? session.setActive(true)
-        try? engine.start()
+        do {
+            try session.setActive(true)
+            try engine.start()
+        } catch {
+            if retryOnFail {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    self?.resumeStay(retryOnFail: false)
+                }
+            }
+        }
     }
 
     var stereoHeadphones: Bool {
         session.currentRoute.outputs.contains { $0.portType == .bluetoothA2DP }
+    }
+
+    var hasBluetoothHeadphones: Bool {
+        session.currentRoute.outputs.contains {
+            $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
+        }
     }
 
     func claim(_ mode: Mode) throws {
@@ -76,7 +111,11 @@ final class PhoneAudio {
 
     func stay(_ on: Bool) {
         stayWanted = on
-        if on { startStay() } else if mode == .stay { stopStay() }
+        if on {
+            if mode == .stay { resumeStay() } else { startStay() }
+        } else if mode == .stay {
+            stopStay()
+        }
     }
 
     private func startStay() {
@@ -104,6 +143,9 @@ final class PhoneAudio {
         engine.stop()
         if let silent { engine.detach(silent) }
         silent = nil
-        release(.stay)
+        if mode == .stay {
+            mode = nil
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 }

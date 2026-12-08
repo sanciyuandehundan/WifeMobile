@@ -3,8 +3,7 @@ import Foundation
 import UIKit
 import WifeLink
 
-/// One line in the conversation with her, kept on the phone (protocol.md 消息): his words, voice messages and photos,
-/// and hers. His wait as ``pending`` until the computer says it has them.
+/// 单条聊天记录（protocol.md 消息）：他的文字、语音和照片，以及她的回复。
 struct Item: Identifiable, Codable, Equatable, ChatOrderItem {
     enum Kind: String, Codable { case text, voice, photo }
 
@@ -12,16 +11,16 @@ struct Item: Identifiable, Codable, Equatable, ChatOrderItem {
     let his: Bool
     var t: Int64                    // ms
     var kind: Kind
-    var text: String                // typed or said; under his voice what she heard, with hers what she said
-    var ms = 0                      // a voice message's length
-    var pending = false             // his, not yet confirmed by the computer
-    var heard: Bool?                // his voice message: nil not heard yet, false not his voice (she did not take it)
-    var link: String?               // hers: a video she wants him to see, ``text`` its title
+    var text: String
+    var ms = 0
+    var pending = false
+    var heard: Bool?
+    var link: String?
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(t) / 1000) }
 }
 
-/// Each character keeps chat.json beside its recordings and photos in the app's own storage.
+/// 按角色分目录持久化 chat.json 与附件（严格净化文件名防路径穿越：audit-1117）。
 final class Chat {
     private struct History: Codable {
         var items: [Item]
@@ -31,7 +30,7 @@ final class Chat {
     private(set) var items: [Item] = []
     private(set) var key: String
     private let root: URL
-    private var folder: URL { root.appendingPathComponent("characters/\(key)", isDirectory: true) }
+    private var folder: URL { root.appendingPathComponent("characters/\(Self.safeName(key))", isDirectory: true) }
     private var index: URL { folder.appendingPathComponent("chat.json") }
     var hasArchive: Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent("characters/legacy/chat.json").path) }
     private let pictures = NSCache<NSString, UIImage>()
@@ -47,6 +46,14 @@ final class Chat {
         self.root = root
         self.key = key
         load()
+    }
+
+    private static func safeName(_ raw: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "unknown" : String(cleaned.prefix(96))
     }
 
     func switchCharacter(key: String) {
@@ -130,7 +137,9 @@ final class Chat {
         return image
     }
 
-    private func file(_ id: String, _ kind: String) -> URL { folder.appendingPathComponent("\(id).\(kind)") }
+    private func file(_ id: String, _ kind: String) -> URL {
+        folder.appendingPathComponent("\(Self.safeName(id)).\(kind)")
+    }
 
     private func save() {
         if let data = try? JSONEncoder().encode(History(items: items, fixedVersion: ChatOrderFix.version)) {
@@ -139,7 +148,7 @@ final class Chat {
     }
 }
 
-/// A recording in a message (protocol.md 声音的编码): each Opus frame after its 2-byte length.
+/// 消息中的录音分帧打包与 Opus 解码（protocol.md 声音的编码）。
 enum Recording {
     static func pack(_ frames: [Data]) -> Data {
         frames.reduce(into: Data()) { out, frame in
@@ -160,7 +169,6 @@ enum Recording {
         return frames
     }
 
-    /// 16-bit samples at ``rate`` (16 kHz for his voice, 48 kHz for hers).
     static func decode(_ data: Data, rate: Int32) -> [Int16] {
         var error: Int32 = 0
         let decoder = opus_decoder_create(rate, 1, &error)!

@@ -190,7 +190,7 @@ class Link(private val keep: Keep) {
 
     /** The computer's latest here on the DHT (today's key, then yesterday's). */
     private suspend fun lookUp(key: ByteArray): JSONObject? {
-        for (onDay in listOf(Crypto.day(), Crypto.day() - 1)) {
+        val today = Crypto.day(); for (onDay in listOf(today, today - 1, today + 1)) {
             val value = dht.get(Crypto.edPublic(Crypto.dhtSeed(key, onDay)), "pc".toByteArray()) ?: continue
             Crypto.open(key, value, "pc".toByteArray())?.let { return it }
         }
