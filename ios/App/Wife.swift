@@ -639,7 +639,7 @@ final class Wife: ObservableObject {
         }
         heartRateMonitor.onReading = { [weak self] reading in
             guard let self, self.connected, self.heartRateEnabled, self.hostAllows("heart_rate") else { return }
-            var payload: [String: Any] = [
+            self.send([
                 "type": "biometrics",
                 "source": reading.source,
                 "bpm": reading.bpm,
@@ -648,12 +648,7 @@ final class Wife: ObservableObject {
                 "trend": reading.trend,
                 "quality": reading.quality,
                 "ts_ms": reading.tsMs,
-            ]
-            if let hrv = reading.hrv { payload["hrv"] = hrv }
-            self.send(payload)
-        }
-        healthLifeMonitor.onLatestHRV = { [weak self] hrv in
-            self?.heartRateMonitor.updateRecentHRV(hrv)
+            ])
         }
         healthLifeMonitor.onHealth = { [weak self] payload in
             guard let self, self.connected, self.healthSleepEnabled, self.hostAllows("health_sleep") else { return }

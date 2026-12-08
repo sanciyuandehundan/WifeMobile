@@ -2,9 +2,8 @@ import Foundation
 import HealthKit
 import UIKit
 
-/// Read-only HealthKit life monitor (sleep, steps/activity, workouts, headphone audio exposure, optional Watch recovery).
-/// Strictly queries only while `UIApplication.shared.isProtectedDataAvailable` is true (unlocked), and silently omits
-/// any Watch-only or unavailable metrics without errors.
+/// Read-only HealthKit life monitor for iPhone + AirPods Pro 3 (sleep, steps/activity, workouts, headphone audio exposure).
+/// Strictly queries only while `UIApplication.shared.isProtectedDataAvailable` is true (unlocked).
 final class HealthLifeMonitor {
     private static let sleepNightDefaultsKey = "healthLastSleepNightKey"
     private static let workoutUUIDsDefaultsKey = "healthReportedWorkoutUUIDs"
@@ -13,7 +12,6 @@ final class HealthLifeMonitor {
     private static let dbUnit = HKUnit.decibelAWeightedSoundPressureLevel()
 
     var onHealth: (([String: Any]) -> Void)?
-    var onLatestHRV: ((Double) -> Void)?
 
     private let store = HKHealthStore()
     private var active = false
@@ -29,7 +27,6 @@ final class HealthLifeMonitor {
     private var lastActivitySentAt: TimeInterval = -10_000
     private var lastAudioAlertAt: TimeInterval = -10_800
     private var lastAudioEventUUID: String?
-    private var lastRecoverySentAt: TimeInterval = -10_000
 
     init() {
         lastSleepNightKey = UserDefaults.standard.string(forKey: Self.sleepNightDefaultsKey) ?? ""
@@ -106,9 +103,6 @@ final class HealthLifeMonitor {
             .distanceWalkingRunning,
             .activeEnergyBurned,
             .headphoneAudioExposure,
-            .restingHeartRate,
-            .heartRateVariabilitySDNN,
-            .environmentalAudioExposure,
             .heartRate,
         ]
         for id in quantities {
@@ -136,8 +130,6 @@ final class HealthLifeMonitor {
         var workoutUUID: String?
         var audioBlock: [String: Any]?
         var audioEventUUID: String?
-        var recoveryBlock: [String: Any]?
-        var freshHRV: Double?
 
         group.enter()
         querySleep(now: now, lastNightKey: knownSleepKey) { block in
@@ -176,25 +168,10 @@ final class HealthLifeMonitor {
             }
         }
 
-        if uptime - lastRecoverySentAt >= 3600 {
-            group.enter()
-            queryRecovery(now: now) { block, hrv in
-                DispatchQueue.main.async {
-                    recoveryBlock = block
-                    freshHRV = hrv
-                    group.leave()
-                }
-            }
-        }
-
         group.notify(queue: .main) { [weak self] in
             guard let self else { return }
             self.inFlight = false
             guard self.active, UIApplication.shared.isProtectedDataAvailable else { return }
-
-            if let hrv = freshHRV {
-                self.onLatestHRV?(hrv)
-            }
 
             var payload: [String: Any] = [
                 "type": "health",
@@ -220,10 +197,6 @@ final class HealthLifeMonitor {
                 if let audioEventUUID { self.lastAudioEventUUID = audioEventUUID }
                 payload["audio_exposure"] = audioBlock
             }
-            if let recoveryBlock {
-                self.lastRecoverySentAt = uptime
-                payload["recovery"] = recoveryBlock
-            }
 
             if payload.count > 2 {
                 self.onHealth?(payload)
@@ -231,7 +204,7 @@ final class HealthLifeMonitor {
         }
     }
 
-    // MARK: - 1. Sleep (schedule_inbed vs wearable_stages)
+    // MARK: - 1. Sleep (iPhone native inBed / asleepUnspecified)
 
     private func querySleep(now: Date, lastNightKey: String, completion: @escaping ([String: Any]?) -> Void) {
         guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else {
@@ -251,11 +224,7 @@ final class HealthLifeMonitor {
             guard !recent.isEmpty else { completion(nil); return }
 
             var inBedSec = 0.0
-            var deepSec = 0.0
-            var remSec = 0.0
-            var coreSec = 0.0
-            var unspecSec = 0.0
-            var awakeSec = 0.0
+            var asleepSec = 0.0
             var earliest: Date?
             var latest: Date?
 
@@ -263,22 +232,19 @@ final class HealthLifeMonitor {
                 let dur = max(0, sample.endDate.timeIntervalSince(sample.startDate))
                 guard dur > 0 else { continue }
                 guard let val = HKCategoryValueSleepAnalysis(rawValue: sample.value) else { continue }
+                switch val {
+                case .inBed:
+                    inBedSec += dur
+                case .asleepUnspecified:
+                    asleepSec += dur
+                default:
+                    continue
+                }
                 if earliest == nil || sample.startDate < earliest! { earliest = sample.startDate }
                 if latest == nil || sample.endDate > latest! { latest = sample.endDate }
-                switch val {
-                case .inBed: inBedSec += dur
-                case .awake: awakeSec += dur
-                case .asleepDeep: deepSec += dur
-                case .asleepREM: remSec += dur
-                case .asleepCore: coreSec += dur
-                case .asleepUnspecified: unspecSec += dur
-                @unknown default: break
-                }
             }
 
-            let asleepSec = deepSec + remSec + coreSec + unspecSec
-            let hasWearableStages = asleepSec >= 1800
-            let totalSec = hasWearableStages ? asleepSec : inBedSec
+            let totalSec = max(inBedSec, asleepSec)
             guard totalSec >= 1800, let wakeDate = latest else {
                 completion(nil)
                 return
@@ -292,18 +258,11 @@ final class HealthLifeMonitor {
 
             var block: [String: Any] = [
                 "night_key": nightKey,
-                "granularity": hasWearableStages ? "wearable_stages" : "schedule_inbed",
                 "wake_ts": wakeDate.timeIntervalSince1970,
             ]
             if let earliest { block["bed_start_ts"] = earliest.timeIntervalSince1970 }
             if inBedSec >= 60 { block["in_bed_min"] = Int((inBedSec / 60).rounded()) }
-            if hasWearableStages {
-                block["asleep_min"] = Int((asleepSec / 60).rounded())
-                if deepSec >= 60 { block["deep_min"] = Int((deepSec / 60).rounded()) }
-                if remSec >= 60 { block["rem_min"] = Int((remSec / 60).rounded()) }
-                if coreSec >= 60 { block["core_min"] = Int((coreSec / 60).rounded()) }
-                if awakeSec >= 60 { block["awake_min"] = Int((awakeSec / 60).rounded()) }
-            }
+            if asleepSec >= 60 { block["asleep_min"] = Int((asleepSec / 60).rounded()) }
             completion(block)
         }
         store.execute(query)
@@ -483,48 +442,6 @@ final class HealthLifeMonitor {
                 }
             }
             completion(block, newEvent?.uuid.uuidString)
-        }
-    }
-
-    // MARK: - 5. Optional Watch Recovery (restingHR, HRV SDNN, environmental noise; nil-omitted)
-
-    private func queryRecovery(now: Date, completion: @escaping ([String: Any]?, Double?) -> Void) {
-        let group = DispatchGroup()
-        var restingHR: Double?
-        var hrvMs: Double?
-        var envNoiseDb: Double?
-
-        func fetchLatest(_ id: HKQuantityTypeIdentifier, window: TimeInterval, unit: HKUnit, assign: @escaping (Double) -> Void) {
-            guard let qType = HKObjectType.quantityType(forIdentifier: id) else { return }
-            group.enter()
-            let pred = HKQuery.predicateForSamples(withStart: now.addingTimeInterval(-window), end: now, options: [])
-            let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
-            let q = HKSampleQuery(sampleType: qType, predicate: pred, limit: 1, sortDescriptors: [sort]) { _, samples, error in
-                var parsed: Double?
-                if error == nil, let sample = samples?.first as? HKQuantitySample {
-                    let value = sample.quantity.doubleValue(for: unit)
-                    if value.isFinite && value > 0 {
-                        parsed = (value * 10).rounded() / 10
-                    }
-                }
-                DispatchQueue.main.async {
-                    if let parsed { assign(parsed) }
-                    group.leave()
-                }
-            }
-            store.execute(q)
-        }
-
-        fetchLatest(.restingHeartRate, window: 24 * 3600, unit: Self.bpmUnit) { restingHR = $0 }
-        fetchLatest(.heartRateVariabilitySDNN, window: 12 * 3600, unit: HKUnit.secondUnit(with: .milli)) { hrvMs = $0 }
-        fetchLatest(.environmentalAudioExposure, window: 30 * 60, unit: Self.dbUnit) { envNoiseDb = $0 }
-
-        group.notify(queue: .main) {
-            var block: [String: Any] = [:]
-            if let restingHR, (30.0...160.0).contains(restingHR) { block["resting_hr"] = restingHR }
-            if let hrvMs, hrvMs < 300.0 { block["hrv_sdnn_ms"] = hrvMs }
-            if let envNoiseDb, envNoiseDb >= 20.0 { block["env_noise_db"] = envNoiseDb }
-            completion(block.isEmpty ? nil : block, hrvMs)
         }
     }
 

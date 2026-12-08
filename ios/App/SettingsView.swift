@@ -73,7 +73,7 @@ struct SettingsView: View {
                         Toggle(isOn: $wife.healthSleepEnabled) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("健康与睡眠作息").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("解锁态只读睡眠作息、步数与锻炼、耳机音量护耳，以及静息心率与 HRV（无 Apple Watch 时自动跳过手表专属项）。")
+                                Text("解锁态只读 iPhone 睡眠作息、步数与锻炼记录，以及 AirPods Pro 3 耳机音量护耳。")
                                     .font(.system(size: 12)).foregroundStyle(P.muted)
                             }
                         }

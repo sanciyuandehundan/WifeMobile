@@ -402,7 +402,6 @@ async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
         "trend": "rising",
         "quality": "good",
         "ts_ms": 1733580001234,
-        "hrv": 46.2,
     })
     await settle()
 
@@ -429,7 +428,6 @@ async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
         "quality": "good",
         "ts_ms": 1733580001234,
         "timestamp": 1733580001.234,
-        "hrv": 46.2,
     }) in her.client.asked
 
 
@@ -440,9 +438,9 @@ async def test_mobile_health_and_life_state_forward_non_empty_sections(her):
     link.on_message({
         "type": "health",
         "ts": 1733600000.5,
-        "sleep": {"night_key": "2026-12-08", "granularity": "schedule_inbed", "in_bed_min": 420},
+        "sleep": {"night_key": "2026-12-08", "in_bed_min": 420},
         "activity": {"steps": 5200, "distance_m": 3800},
-        "recovery": {},
+        "workout": {},
     })
     link.on_message({"type": "health", "ts": 1733600001.0})
     link.on_message({
@@ -459,7 +457,7 @@ async def test_mobile_health_and_life_state_forward_non_empty_sections(her):
         ("mobile.health", {
             "session": phone.dev.hex(),
             "ts": 1733600000.5,
-            "sleep": {"night_key": "2026-12-08", "granularity": "schedule_inbed", "in_bed_min": 420},
+            "sleep": {"night_key": "2026-12-08", "in_bed_min": 420},
             "activity": {"steps": 5200, "distance_m": 3800},
         }),
         ("mobile.life_state", {

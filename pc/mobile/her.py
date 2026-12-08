@@ -524,8 +524,6 @@ class Her:
                 "ts_ms": ts_ms,
                 "timestamp": timestamp,
             }
-            if message.get("hrv") is not None:
-                body["hrv"] = float(message["hrv"])
             await asyncio.to_thread(self.client.request, "mobile.biometrics", body, timeout=5)
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug("手机心率数据没能送达：%s", exc)
@@ -538,7 +536,7 @@ class Her:
             if message.get("ts") is not None:
                 body["ts"] = float(message["ts"])
             has_section = False
-            for key in ("sleep", "activity", "workout", "audio_exposure", "recovery"):
+            for key in ("sleep", "activity", "workout", "audio_exposure"):
                 section = message.get(key)
                 if isinstance(section, dict) and section:
                     body[key] = section
