@@ -43,7 +43,7 @@ class Wife:
             before = self.sleeping
             self.sleeping = body.get("on", body.get("text") == "哄我睡")
             return {"active": self.sleeping, "was_active": before, "enabled": True}
-        if method in ("mobile.camera", "mobile.touch", "mobile.biometrics"):
+        if method in ("mobile.camera", "mobile.touch", "mobile.biometrics", "mobile.health", "mobile.life_state"):
             return {"ok": True}
         if method == "tts":
             return NS(data=clip())
@@ -402,6 +402,7 @@ async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
         "trend": "rising",
         "quality": "good",
         "ts_ms": 1733580001234,
+        "hrv": 46.2,
     })
     await settle()
 
@@ -427,7 +428,74 @@ async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
         "trend": "rising",
         "quality": "good",
         "ts_ms": 1733580001234,
+        "timestamp": 1733580001.234,
+        "hrv": 46.2,
     }) in her.client.asked
+
+
+async def test_mobile_health_and_life_state_forward_non_empty_sections(her):
+    phone, link = Device(b"life0001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+
+    link.on_message({
+        "type": "health",
+        "ts": 1733600000.5,
+        "sleep": {"night_key": "2026-12-08", "granularity": "schedule_inbed", "in_bed_min": 420},
+        "activity": {"steps": 5200, "distance_m": 3800},
+        "recovery": {},
+    })
+    link.on_message({"type": "health", "ts": 1733600001.0})
+    link.on_message({
+        "type": "life_state",
+        "ts": 1733600002.25,
+        "motion": {"activity": "walking", "confidence": "high", "since_ts": 1733599950.0},
+        "head": {"gesture": "nod"},
+        "device": {"battery_pct": 14, "low_battery": True, "charging": False, "locked": False},
+    })
+    link.on_message({"type": "life_state", "ts": 1733600003.0, "device": {}})
+    await settle()
+
+    assert her.client.asked == [
+        ("mobile.health", {
+            "session": phone.dev.hex(),
+            "ts": 1733600000.5,
+            "sleep": {"night_key": "2026-12-08", "granularity": "schedule_inbed", "in_bed_min": 420},
+            "activity": {"steps": 5200, "distance_m": 3800},
+        }),
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "ts": 1733600002.25,
+            "motion": {"activity": "walking", "confidence": "high", "since_ts": 1733599950.0},
+            "head": {"gesture": "nod"},
+            "device": {"battery_pct": 14, "low_battery": True, "charging": False, "locked": False},
+        }),
+    ]
+
+
+async def test_sync_health_forwards_sensory_gates_to_phone_state(her):
+    phone, link = Device(b"gates001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+    assert "gates" not in link.sent[-1]
+
+    gates = {
+        "camera": False,
+        "heart_rate": True,
+        "health_sleep": True,
+        "motion_activity": False,
+        "device_state": True,
+        "haptics": True,
+    }
+    await her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
+    assert link.sent[-1]["type"] == "state"
+    assert link.sent[-1]["gates"] == gates
+
+    count = len(link.sent)
+    await her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
+    assert len(link.sent) == count
+
+    updated = {**gates, "health_sleep": False, "motion_activity": True}
+    await her._sync_health({"name": "她", "sensory_gates": updated}, her._state())
+    assert link.sent[-1]["gates"] == updated
 
 
 async def test_mobile_haptic_downlink_forwards_to_targeted_or_all_connected_phones(her):

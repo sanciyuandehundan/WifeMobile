@@ -111,13 +111,15 @@
 | 手机→电脑 | `{"type":"enroll","opus"}` 一段录声纹的话；`{"type":"enroll","clear":true}` 清掉手机声纹 |
 | 手机→电脑 | `{"type":"camera_frame","ts","trigger","facing","jpeg"}` 开启摄像头抽帧后，仅在前台或通话时于说话触发或每 25 s 抓一帧短边 512 px 的 JPEG（b64，纯内存不落盘），电脑以二进制上传 `mobile.camera` 转发给宿主；默认关闭 |
 | 手机→电脑 | `{"type":"touch","gesture","intensity","duration_ms"}` 手机触觉事件（`near_ear`、`put_down`、`double_tap`、`pet`、`hold`），电脑以 `mobile.touch` 转发给宿主 |
-| 手机→电脑 | `{"type":"biometrics","source","bpm","baseline_bpm","delta_bpm","trend","quality","ts_ms"}` 耳机心率（AirPods Pro 3 经 HealthKit 轻量 `.mindAndBody` 会话唤醒并在结束时 `discardWorkout()`，附标准 BLE `0x180D` 回退；15 s 或变化 ≥8 bpm 上报），电脑以 `mobile.biometrics` 转发给宿主；默认关闭 |
+| 手机→电脑 | `{"type":"biometrics","source","bpm","baseline_bpm","delta_bpm","trend","quality","ts_ms","hrv"}` 耳机心率（AirPods Pro 3 经 HealthKit 轻量 `.mindAndBody` 会话唤醒并在结束时 `discardWorkout()`，附标准 BLE `0x180D` 回退；15 s 或变化 ≥8 bpm 上报；`hrv` 为可选 ms 值，无手表时省略），电脑补齐秒级 `timestamp` 并以 `mobile.biometrics` 转发给宿主；默认关闭 |
+| 手机→电脑 | `{"type":"health","ts","sleep","activity","workout","audio_exposure","recovery"}` 解锁态只读 HealthKit 聚合上报，各子块均可选、无样本或无 Apple Watch 的字段省略，电脑以 `mobile.health` 转发给宿主；默认关闭。`sleep` 含 `night_key` 与 `granularity`（`schedule_inbed` 卧床估算 / `wearable_stages` 深浅分期）；`activity` 含 `steps`/`distance_m`/`active_kcal`；`workout` 含结束 ≤30 m 且 ≥5 m 的新锻炼；`audio_exposure` 仅在 15 m ≥85 dB 或新事件时上报（3 h 冷却）；`recovery` 含可选的 `resting_hr`/`hrv_sdnn_ms`/`env_noise_db` |
+| 手机→电脑 | `{"type":"life_state","ts","network","motion","head","device"}` 低侵扰生活与设备状态聚合上报，各子块均可选，电脑以 `mobile.life_state` 转发给宿主。`network`（`kind`/`constrained`）；`motion`（`stationary`/`walking`/`running`/`cycling`/`automotive`，持续 ≥45 s 才切换）；`head`（与头追共享耳机运动单例：`nod`/`shake` 8 s 冷却，`head_down`/`lying_side`/`lying_back` 持续 ≥120 s 才报、15 m 冷却）；`device`（低电量、充电/锁屏/扣放、深夜 23:00–05:00 充电锁屏 ≥15 m 置 `bedtime_settled`、可选 `focus_active`） |
 | 两边 | `{"type":"got","ids":[…]}` 收到并存下了这些条 |
 | 电脑→手机 | `{"type":"haptic","pattern","intensity","sharpness","bpm","duration_ms","turn_id"}` 宿主 `mobile.haptic` 下发的细腻触觉波形（`heartbeat`、`caress`、`kiss_tap`、`rhythm`、`nudge`、`stop`），由手机 CoreHaptics 合成播放，关闭震动开关时忽略 |
 | 电脑→手机 | `{"type":"her","id","t","text","ms","opus","link","relay_stream","her","character"}` 她的一条话；没有声音时只有 `text`。同一个 `id` 再来一次是补上她的声音。`link`：她自己刷B站看到、想给他看的视频，`text` 是标题，点开就是这个链接。可选的 `relay_stream` 仅发给收到该实时语音流的手机；手机发现这条流已播过或正在播，就不再自动播放气泡 |
 | 电脑→手机 | `{"type":"heard","id","text","ok"}` 他那段语音听成了什么；`ok=false`：声纹对不上，她没当成他说的 |
 | 电脑→手机 | `{"type":"reply","turn","text","final"}` 她正在说的话，一个字一个字地出来，只给界面看、不存；说完会另有一条 `her`。`{"type":"cancel","turn"}` 她这句被打断了 |
-| 电脑→手机 | `{"type":"state","name","character","avatar_id","awake","away","voiceprint"}` 她的名字、角色标识、头像 ID（空串表示无头像）、电脑上的她醒着没有、他是不是离开了电脑、手机声纹录了几段 |
+| 电脑→手机 | `{"type":"state","name","character","avatar_id","awake","away","voiceprint","gates"}` 她的名字、角色标识、头像 ID（空串表示无头像）、电脑上的她醒着没有、他是不是离开了电脑、手机声纹录了几段；可选的 `gates` 透传宿主感官门禁（`{"camera","heart_rate","health_sleep","motion_activity","device_state","haptics"}`），宿主关闭时手机不启动对应传感器 |
 | 电脑→手机 | `{"type":"avatar","id","jpeg"}` 新头像（160×160 JPEG，用 b64 编码）；如果手机在 `hello` 报了相同 ID，重连时不再发送 |
 | 电脑→手机 | `state.sleep:true` 表示电脑支持哄睡；`{"type":"sleep","on":true}` 开始收听，`on:false` 表示已结束（可带 `note` 说明） |
 | 电脑→手机 | `{"type":"voiceprint","count","error"}` 录声纹的结果，`error` 可以没有 |

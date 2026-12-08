@@ -70,6 +70,30 @@ struct SettingsView: View {
                             }
                         }
                         .tint(P.accent)
+                        Toggle(isOn: $wife.healthSleepEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("健康与睡眠作息").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("解锁态只读睡眠作息、步数与锻炼、耳机音量护耳，以及静息心率与 HRV（无 Apple Watch 时自动跳过手表专属项）。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
+                        Toggle(isOn: $wife.motionActivityEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("出行与头部动作").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("零定位权限感知步行与通勤状态，并在佩戴耳机时识别点头、摇头及持续低头或躺卧姿态。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
+                        Toggle(isOn: $wife.deviceStateEnabled) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("设备状态与防打扰").font(.system(size: 15)).foregroundStyle(P.text)
+                                Text("感知低电量、充电/锁屏、专注模式，以及深夜充电锁屏自动静默不打扰。")
+                                    .font(.system(size: 12)).foregroundStyle(P.muted)
+                            }
+                        }
+                        .tint(P.accent)
                     }
                     Card {
                         Heading("电脑")

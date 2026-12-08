@@ -11,6 +11,7 @@ struct HeartRateReading {
     let trend: String
     let quality: String
     let tsMs: Int64
+    let hrv: Double?
 }
 
 /// Heart rate monitor: uses HealthKit (lightweight .mindAndBody HKWorkoutSession on iOS 26+ to wake AirPods Pro 3,
@@ -36,8 +37,14 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private var recent: [Double] = []
     private var lastSentAt: TimeInterval = -100
     private var lastSentBpm: Double?
+    private var recentHRV: (ms: Double, at: TimeInterval)?
 
     deinit { stop() }
+
+    func updateRecentHRV(_ ms: Double) {
+        guard ms.isFinite, ms > 0, ms < 300 else { return }
+        recentHRV = ((ms * 10).rounded() / 10, ProcessInfo.processInfo.systemUptime)
+    }
 
     func setActive(_ on: Bool) {
         if on { start() } else { stop() }
@@ -255,6 +262,12 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         guard shouldSend else { return }
         lastSentAt = now
         lastSentBpm = bpm
+        let freshHRV: Double?
+        if let hrv = recentHRV, now - hrv.at <= 12 * 3600 {
+            freshHRV = hrv.ms
+        } else {
+            freshHRV = nil
+        }
         onReading?(HeartRateReading(
             source: source,
             bpm: bpm,
@@ -262,7 +275,8 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             deltaBpm: delta,
             trend: trend,
             quality: quality,
-            tsMs: tsMs
+            tsMs: tsMs,
+            hrv: freshHRV
         ))
     }
 }

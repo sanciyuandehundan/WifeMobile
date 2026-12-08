@@ -4,7 +4,11 @@ import simd
 import WifeLink
 
 final class HeadPose {
+    static let shared = HeadPose()
+
     enum Profile: String, CaseIterable { case desk = "桌前", bed = "床上" }
+
+    var onMotionSample: ((CMDeviceMotion) -> Void)?
 
     private let motion = CMHeadphoneMotionManager()
     private let phoneMotion = CMMotionManager()
@@ -15,6 +19,9 @@ final class HeadPose {
     private var compassStopAt: TimeInterval = 0
     private var phoneYaw: Float?
     private var phoneYawAt: TimeInterval = -100
+    private var audioActive = false
+    private var gestureMonitoring = false
+    private var gestureTimer: DispatchSourceTimer?
     private(set) var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private(set) var tracking = false
     private(set) var compassReady = false
@@ -101,24 +108,78 @@ final class HeadPose {
         return anchor.alignToRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
     }
 
+    /// Enables lightweight 10 Hz headphone motion polling for head gesture/posture detection when spatial audio relay is off.
+    func setGestureMonitoring(_ on: Bool) {
+        guard on != gestureMonitoring else { return }
+        gestureMonitoring = on
+        if on {
+            if !audioActive { startGestureTimer() }
+        } else {
+            stopGestureTimer()
+            if !audioActive {
+                motion.stopDeviceMotionUpdates()
+                stamp = -1
+            }
+        }
+    }
+
+    private func ensureHeadphoneMotionStarted() -> Bool {
+        let permission = CMHeadphoneMotionManager.authorizationStatus()
+        guard permission != .denied && permission != .restricted, motion.isDeviceMotionAvailable else { return false }
+        if !motion.isDeviceMotionActive {
+            motion.startDeviceMotionUpdates()
+        }
+        return true
+    }
+
+    private func startGestureTimer() {
+        guard gestureTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(15))
+        timer.setEventHandler { [weak self] in self?.pollForGestures() }
+        timer.resume()
+        gestureTimer = timer
+    }
+
+    private func stopGestureTimer() {
+        gestureTimer?.cancel()
+        gestureTimer = nil
+    }
+
+    private func pollForGestures() {
+        guard gestureMonitoring, !audioActive else { return }
+        guard ensureHeadphoneMotionStarted() else { return }
+        if let sample = motion.deviceMotion, sample.timestamp != stamp {
+            stamp = sample.timestamp
+            onMotionSample?(sample)
+        }
+    }
+
     func stop() {
-        motion.stopDeviceMotionUpdates()
+        audioActive = false
         stopPhoneCompass()
-        stamp = -1
         received = -100
         phoneYaw = nil
         phoneYawAt = -100
         compassReady = false
         tracking = false
         anchor.resetHeadOffset()
+        if gestureMonitoring {
+            startGestureTimer()
+        } else {
+            motion.stopDeviceMotionUpdates()
+            stamp = -1
+        }
     }
 
     func update(_ node: AVAudioEnvironmentNode) {
-        let permission = CMHeadphoneMotionManager.authorizationStatus()
-        if permission != .denied && permission != .restricted,
-           motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive {
-            motion.startDeviceMotionUpdates()
-            if anchor.roomWorldYaw != nil { requestCompassWindow(seconds: 4) }
+        if !audioActive {
+            audioActive = true
+            stopGestureTimer()
+        }
+        let wasMotionActive = motion.isDeviceMotionActive
+        if ensureHeadphoneMotionStarted(), !wasMotionActive, anchor.roomWorldYaw != nil {
+            requestCompassWindow(seconds: 4)
         }
         let now = ProcessInfo.processInfo.systemUptime
         samplePhoneCompass(now: now)
@@ -128,6 +189,7 @@ final class HeadPose {
             received = now
             let q = sample.attitude.quaternion
             reading = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
+            onMotionSample?(sample)
         }
         tracking = motion.isDeviceMotionAvailable && now - received < 0.40
         if !tracking && wasTracking {

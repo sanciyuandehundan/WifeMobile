@@ -80,6 +80,24 @@ final class Wife: ObservableObject {
             updateSensors()
         }
     }
+    @Published var healthSleepEnabled = UserDefaults.standard.bool(forKey: "healthSleepEnabled") {
+        didSet {
+            UserDefaults.standard.set(healthSleepEnabled, forKey: "healthSleepEnabled")
+            updateSensors()
+        }
+    }
+    @Published var motionActivityEnabled = UserDefaults.standard.bool(forKey: "motionActivityEnabled") {
+        didSet {
+            UserDefaults.standard.set(motionActivityEnabled, forKey: "motionActivityEnabled")
+            updateSensors()
+        }
+    }
+    @Published var deviceStateEnabled = UserDefaults.standard.object(forKey: "deviceStateEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(deviceStateEnabled, forKey: "deviceStateEnabled")
+            updateSensors()
+        }
+    }
     @Published var voiceprints = 0
     @Published var enrolling = ""               // what the computer said about the last voiceprint recording
     @Published var note = ""
@@ -108,6 +126,9 @@ final class Wife: ObservableObject {
     private let hapticEngine = HapticEngine()
     private let touchSensor = TouchSensor()
     private let heartRateMonitor = HeartRateMonitor()
+    private let healthLifeMonitor = HealthLifeMonitor()
+    private let lifeStateMonitor = LifeStateMonitor(headPose: .shared)
+    private var hostGates: [String: Bool] = [:]
     lazy var link: WifeLink.Link = {                 // SwiftUI has a Link of its own
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -233,6 +254,7 @@ final class Wife: ObservableObject {
         refresh()
         updateBluetooth()
         updateSensors()
+        healthLifeMonitor.refreshNow()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         guard paired else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -438,6 +460,17 @@ final class Wife: ObservableObject {
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             voiceprints = (message["voiceprint"] as? NSNumber)?.intValue ?? voiceprints
+            if let rawGates = message["gates"] as? [String: Any] {
+                var parsed: [String: Bool] = [:]
+                for (key, value) in rawGates {
+                    if let flag = value as? Bool { parsed[key] = flag }
+                }
+                if parsed != hostGates {
+                    hostGates = parsed
+                    if !hostAllows("haptics") { hapticEngine.stop() }
+                    updateSensors()
+                }
+            }
             rememberRole(message)
             if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
                 clearAvatar()
@@ -497,7 +530,7 @@ final class Wife: ObservableObject {
             rememberRole(message, card: true)
             if awake == true { resend() }
         case "haptic":
-            guard hapticsEnabled else { return }
+            guard hapticsEnabled && hostAllows("haptics") else { return }
             let pattern = message["pattern"] as? String ?? ""
             let intensity = (message["intensity"] as? NSNumber)?.floatValue ?? 0.6
             let sharpness = (message["sharpness"] as? NSNumber)?.floatValue ?? 0.35
@@ -577,12 +610,12 @@ final class Wife: ObservableObject {
     func type(_ text: String) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
-        if cameraEnabled { cameraSampler.captureNow(trigger: "speech") }
+        if cameraEnabled && hostAllows("camera") { cameraSampler.captureNow(trigger: "speech") }
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .text, text: words, pending: true))
     }
 
     func sendVoice(_ recording: Data, ms: Int) {
-        if cameraEnabled { cameraSampler.captureNow(trigger: "speech") }
+        if cameraEnabled && hostAllows("camera") { cameraSampler.captureNow(trigger: "speech") }
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .voice, text: "", ms: ms, pending: true),
              voice: recording)
     }
@@ -591,9 +624,13 @@ final class Wife: ObservableObject {
         touchSensor.reportGesture(gesture, intensity: intensity, durationMs: durationMs)
     }
 
+    private func hostAllows(_ gate: String) -> Bool {
+        hostGates[gate] ?? true
+    }
+
     private func initSensors() {
         cameraSampler.onFrame = { [weak self] jpeg, trigger, facing, ts in
-            guard let self, self.connected, self.cameraEnabled else { return }
+            guard let self, self.connected, self.cameraEnabled, self.hostAllows("camera") else { return }
             self.send(["type": "camera_frame", "ts": ts, "trigger": trigger, "facing": facing, "jpeg": Crypto.b64(jpeg)])
         }
         touchSensor.onTouch = { [weak self] gesture, intensity, durationMs in
@@ -601,8 +638,8 @@ final class Wife: ObservableObject {
             self.send(["type": "touch", "gesture": gesture, "intensity": intensity, "duration_ms": durationMs])
         }
         heartRateMonitor.onReading = { [weak self] reading in
-            guard let self, self.connected, self.heartRateEnabled else { return }
-            self.send([
+            guard let self, self.connected, self.heartRateEnabled, self.hostAllows("heart_rate") else { return }
+            var payload: [String: Any] = [
                 "type": "biometrics",
                 "source": reading.source,
                 "bpm": reading.bpm,
@@ -611,19 +648,47 @@ final class Wife: ObservableObject {
                 "trend": reading.trend,
                 "quality": reading.quality,
                 "ts_ms": reading.tsMs,
-            ])
+            ]
+            if let hrv = reading.hrv { payload["hrv"] = hrv }
+            self.send(payload)
+        }
+        healthLifeMonitor.onLatestHRV = { [weak self] hrv in
+            self?.heartRateMonitor.updateRecentHRV(hrv)
+        }
+        healthLifeMonitor.onHealth = { [weak self] payload in
+            guard let self, self.connected, self.healthSleepEnabled, self.hostAllows("health_sleep") else { return }
+            self.send(payload)
+        }
+        lifeStateMonitor.onLifeState = { [weak self] payload in
+            guard let self, self.connected else { return }
+            var filtered = payload
+            if !(self.motionActivityEnabled && self.hostAllows("motion_activity")) {
+                filtered.removeValue(forKey: "motion")
+                filtered.removeValue(forKey: "head")
+            }
+            if !(self.deviceStateEnabled && self.hostAllows("device_state")) {
+                filtered.removeValue(forKey: "device")
+                filtered.removeValue(forKey: "network")
+            }
+            guard filtered["motion"] != nil || filtered["head"] != nil || filtered["device"] != nil || filtered["network"] != nil else { return }
+            self.send(filtered)
         }
     }
 
     private func updateSensors() {
         let activeUI = front || inCall
+        let keepBg = activeUI || stayConnected || sleeping || computerAudio.enabled
         touchSensor.setActive(paired && activeUI)
-        cameraSampler.setActive(paired && cameraEnabled && activeUI) { [weak self] in
+        cameraSampler.setActive(paired && cameraEnabled && hostAllows("camera") && activeUI) { [weak self] in
             self?.cameraEnabled = false
             self?.note = "没有相机权限：在 iPhone 的设置里给 Wife 打开相机"
         }
-        let keepHeartRate = paired && heartRateEnabled && (activeUI || stayConnected || sleeping || computerAudio.enabled)
-        heartRateMonitor.setActive(keepHeartRate)
+        heartRateMonitor.setActive(paired && heartRateEnabled && hostAllows("heart_rate") && keepBg)
+        healthLifeMonitor.setActive(paired && healthSleepEnabled && hostAllows("health_sleep") && keepBg)
+        lifeStateMonitor.configure(
+            motionEnabled: paired && motionActivityEnabled && hostAllows("motion_activity") && keepBg,
+            deviceEnabled: paired && deviceStateEnabled && hostAllows("device_state") && keepBg
+        )
     }
 
     /// A photo, its longest side made at most 1600 pixels (protocol.md).
@@ -781,7 +846,7 @@ final class Wife: ObservableObject {
                 self.voice = voice
                 self.inCall = true
                 self.updateSensors()
-                if self.cameraEnabled { self.cameraSampler.captureNow(trigger: "speech") }
+                if self.cameraEnabled && self.hostAllows("camera") { self.cameraSampler.captureNow(trigger: "speech") }
                 session.message(["type": "call", "on": true, "near": self.near])
             }
         }

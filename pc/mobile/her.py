@@ -103,6 +103,7 @@ class Her:
         self.call: Call | None = None
         self.bed: Bed | None = None
         self.sleep_supported = False
+        self.gates: dict[str, bool] | None = None
         self._asking: Phone | None = None          # whose words she is answering (her reply as it is written goes there)
         self._streams: dict[int, dict] = {}        # live or recorded voice by stream
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}   # turn → her item and the phones that got it
@@ -192,9 +193,12 @@ class Her:
         return self.phones[device.dev]
 
     def _state(self) -> dict:
-        return {"type": "state", "name": self.name, "character": self.character,
-                "awake": bool(self.awake), "away": self.away,
-                "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
+        state = {"type": "state", "name": self.name, "character": self.character,
+                 "awake": bool(self.awake), "away": self.away,
+                 "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
+        if self.gates is not None:
+            state["gates"] = dict(self.gates)
+        return state
 
     def _role(self) -> dict:
         return {"her": self.name, "character": self.character}
@@ -274,6 +278,10 @@ class Her:
             asyncio.create_task(self._touch(phone, message))
         elif kind == "biometrics":
             asyncio.create_task(self._biometrics(phone, message))
+        elif kind == "health":
+            asyncio.create_task(self._health(phone, message))
+        elif kind == "life_state":
+            asyncio.create_task(self._life_state(phone, message))
 
     async def _talk(self, phone: Phone) -> None:
         """His items one after another, the way he sent them. One she can't take now (Wife asleep or busy) stays on
@@ -503,6 +511,8 @@ class Her:
             return
         try:
             bpm = float(message["bpm"])
+            ts_ms = int(message["ts_ms"]) if message.get("ts_ms") is not None else now_ms()
+            timestamp = float(message["timestamp"]) if message.get("timestamp") is not None else ts_ms / 1000.0
             body = {
                 "session": phone.device.dev.hex(),
                 "source": str(message.get("source") or "healthkit"),
@@ -511,11 +521,52 @@ class Her:
                 "delta_bpm": float(message.get("delta_bpm", 0.0)),
                 "trend": str(message.get("trend") or "steady"),
                 "quality": str(message.get("quality") or "good"),
-                "ts_ms": int(message["ts_ms"]) if message.get("ts_ms") is not None else now_ms(),
+                "ts_ms": ts_ms,
+                "timestamp": timestamp,
             }
+            if message.get("hrv") is not None:
+                body["hrv"] = float(message["hrv"])
             await asyncio.to_thread(self.client.request, "mobile.biometrics", body, timeout=5)
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug("手机心率数据没能送达：%s", exc)
+
+    async def _health(self, phone: Phone, message: dict) -> None:
+        if self.client is None:
+            return
+        try:
+            body: dict = {"session": phone.device.dev.hex()}
+            if message.get("ts") is not None:
+                body["ts"] = float(message["ts"])
+            has_section = False
+            for key in ("sleep", "activity", "workout", "audio_exposure", "recovery"):
+                section = message.get(key)
+                if isinstance(section, dict) and section:
+                    body[key] = section
+                    has_section = True
+            if not has_section:
+                return
+            await asyncio.to_thread(self.client.request, "mobile.health", body, timeout=5)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("手机健康作息数据没能送达：%s", exc)
+
+    async def _life_state(self, phone: Phone, message: dict) -> None:
+        if self.client is None:
+            return
+        try:
+            body: dict = {"session": phone.device.dev.hex()}
+            if message.get("ts") is not None:
+                body["ts"] = float(message["ts"])
+            has_section = False
+            for key in ("network", "motion", "head", "device"):
+                section = message.get(key)
+                if isinstance(section, dict) and section:
+                    body[key] = section
+                    has_section = True
+            if not has_section:
+                return
+            await asyncio.to_thread(self.client.request, "mobile.life_state", body, timeout=5)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("手机生活状态数据没能送达：%s", exc)
 
     # ── a call: the phone is his microphone and her speaker ──
     def _start_call(self, phone: Phone, near: bool) -> None:
@@ -581,6 +632,8 @@ class Her:
             self.card = None
             self._card_changed.set()
         self.sleep_supported = bool(health.get("mobile_sleep"))
+        if isinstance(raw_gates := health.get("sensory_gates"), dict):
+            self.gates = {str(k): bool(v) for k, v in raw_gates.items() if isinstance(v, bool)}
         self.awake = True
         avatar_id = health.get("avatar_id") or ""
         if avatar_id != self.avatar_id:
@@ -620,6 +673,8 @@ class Her:
         client.on("mobile.haptic", lambda b: later(self._haptic, b))
         health = client.health()
         self.sleep_supported = bool(health.get("mobile_sleep"))
+        if isinstance(raw_gates := health.get("sensory_gates"), dict):
+            self.gates = {str(k): bool(v) for k, v in raw_gates.items() if isinstance(v, bool)}
         try:
             self.voiceprints = client.request("voiceprint", {"action": "count"})["count"]
         except WifeError:                          # speech recognition off, or a Wife from before phone voiceprints

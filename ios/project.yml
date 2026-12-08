@@ -36,9 +36,10 @@ targets:
         NSCameraUsageDescription: 扫电脑上的配对码、拍照片，以及在开启时让她看看眼前的画面。
         NSLocalNetworkUsageDescription: 在家时直接连电脑上的她。
         NSBluetoothAlwaysUsageDescription: 用蓝牙直连配对的电脑，收发聊天消息和中转声音。
-        NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里，以及识别轻敲手机。
-        NSHealthShareUsageDescription: 读取 AirPods 或心率设备的心率，让她察觉你的状态变化。
+        NSMotionUsageDescription: 用耳机的头部方向把她的声音放在房间里，识别轻敲手机，以及在开启时感知步行通勤与点头摇头等头部动作。
+        NSHealthShareUsageDescription: 在开启时只读心率、睡眠作息、步数与活动量、锻炼记录、耳机音量暴露，以及（若有手表）静息心率与 HRV，让她察觉你的状态变化。
         NSHealthUpdateUsageDescription: 唤醒 AirPods 光学心率传感器需要短暂启用体能训练会话，结束时自动丢弃，不写入健身记录。
+        NSFocusStatusUsageDescription: 在开启设备状态感知时读取专注/勿扰状态，避免在你专注或休息时打扰你。
     entitlements:
       path: App/Wife.entitlements
       properties:

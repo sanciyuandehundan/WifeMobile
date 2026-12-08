@@ -145,7 +145,7 @@ final class RelayMixer {
     private var canceled: [UInt64] = []
     private var heard: [UInt64] = []
     private var limiter: AVAudioUnit?
-    let pose = HeadPose()
+    let pose = HeadPose.shared
     private(set) var running = false
     var messageMix: AVAudioMixerNode? { running ? mix : nil }
     var hasLiveVoice: Bool { streams[.wife] != nil || streams[.wifeStereo] != nil }
