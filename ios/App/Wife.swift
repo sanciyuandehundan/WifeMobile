@@ -703,6 +703,10 @@ final class Wife: ObservableObject {
             let bpm = (message["bpm"] as? NSNumber)?.doubleValue
             let durationMs = (message["duration_ms"] as? NSNumber)?.intValue
             hapticEngine.play(pattern: pattern, intensity: intensity, sharpness: sharpness, bpm: bpm, durationMs: durationMs)
+        case "follow", "spatial":
+            if let mode = (message["follow"] as? String) ?? ((message["body"] as? [String: Any])?["follow"] as? String) {
+                HeadPose.shared.setFollowMode(mode)
+            }
         default:
             break
         }

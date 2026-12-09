@@ -529,3 +529,37 @@ async def test_mobile_haptic_downlink_forwards_to_targeted_or_all_connected_phon
 
     her._haptic({"pattern": ""})
     assert link1.sent[-1]["pattern"] == "caress"
+
+
+async def test_mobile_life_state_forwards_moving_away_and_micro_presence(her):
+    phone, link = Device(b"life0002", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+
+    link.on_message({
+        "type": "life_state",
+        "ts": 1733601000.0,
+        "motion": {"moving_away": True, "distance_m": 2.4},
+        "device": {"earbud_connected": True, "late_night_wake": True},
+    })
+    link.on_message({
+        "type": "life_state",
+        "ts": 1733601005.0,
+        "moving_away": {"distance_m": 3.1},
+        "earbud_connected": True,
+    })
+    await settle()
+
+    assert her.client.asked == [
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "ts": 1733601000.0,
+            "motion": {"moving_away": True, "distance_m": 2.4},
+            "device": {"earbud_connected": True, "late_night_wake": True},
+        }),
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "ts": 1733601005.0,
+            "moving_away": {"distance_m": 3.1},
+            "earbud_connected": True,
+        }),
+    ]

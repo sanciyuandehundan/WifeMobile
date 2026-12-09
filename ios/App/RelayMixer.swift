@@ -249,6 +249,9 @@ final class RelayMixer {
     }
 
     func control(_ record: RelayRecord, _ body: [String: Any]) {
+        if let follow = body["follow"] as? String {
+            pose.setFollowMode(follow)
+        }
         switch body["action"] as? String {
         case "start":
             guard let raw = body["track"] as? UInt8, let track = RelayRecord.Track(rawValue: raw),
@@ -269,6 +272,10 @@ final class RelayMixer {
             }
             early.removeAll { $0.stream == record.stream }
             if let track = streams.first(where: { $0.value.id == record.stream })?.key { finish(track, whole: false) }
+        case "follow":
+            if let mode = (body["follow"] as? String) ?? (body["mode"] as? String) {
+                pose.setFollowMode(mode)
+            }
         default: break
         }
     }

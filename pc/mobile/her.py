@@ -747,6 +747,15 @@ class Her:
                 if isinstance(section, dict) and section:
                     body[key] = section
                     has_section = True
+            if "moving_away" in message and message["moving_away"] is not None:
+                ma = message["moving_away"]
+                if isinstance(ma, (bool, int, float, dict)):
+                    body["moving_away"] = ma
+                    has_section = True
+            for ev_key in ("earbud_connected", "late_night_wake"):
+                if message.get(ev_key) is True:
+                    body[ev_key] = True
+                    has_section = True
             if not has_section:
                 return
             await asyncio.to_thread(self.client.request, "mobile.life_state", body, timeout=5)

@@ -7,8 +7,10 @@ final class HeadPose {
     static let shared = HeadPose()
 
     enum Profile: String, CaseIterable { case desk = "桌前", bed = "床上" }
+    enum FollowMode: String { case chase, stay }
 
     var onMotionSample: ((CMDeviceMotion) -> Void)?
+    var onMovingAwayChanged: ((Bool, Float) -> Void)?
     /// 路线 2（ARKit 6DoF 房间世界锚点）可插拔提供者；默认 nil，保持路线 1（AirPods Pro 3 耳机陀螺仪 + iPhone 地磁）零相机开销运行。
     var route2Provider: SpatialWorldAnchorProvider?
 
@@ -28,6 +30,17 @@ final class HeadPose {
     private(set) var listenerPosition = SIMD3<Float>.zero
     private(set) var tracking = false
     private(set) var compassReady = false
+    private(set) var followMode: FollowMode = .chase
+    private(set) var isWalkingAway = false
+    private(set) var estimatedWalkDistanceM: Float = 0
+    private var gaitArmed = true
+    private var lastStepPeakAt: TimeInterval = -100
+    private var cadenceStepStreak = 0
+    private var activityWalking = false
+    private var walkStartedAt: TimeInterval = -100
+    private var anchorLagOffset = SIMD3<Float>.zero
+    private var springVelocity = SIMD3<Float>.zero
+    private var lastPhysicsAt: TimeInterval = -100
     var profile: Profile = .desk { didSet { load() } }
     private var anchor = WorldAnchor()
 
@@ -42,7 +55,96 @@ final class HeadPose {
         let saved = UserDefaults.standard.object(forKey: compassKey) as? NSNumber
         anchor = WorldAnchor(roomWorldYaw: saved?.floatValue)
         listenerPosition = .zero
+        resetGaitAndLag()
         if saved != nil { requestCompassWindow(seconds: 4) }
+    }
+
+    private func resetGaitAndLag() {
+        followMode = .chase
+        isWalkingAway = false
+        estimatedWalkDistanceM = 0
+        gaitArmed = true
+        lastStepPeakAt = -100
+        cadenceStepStreak = 0
+        activityWalking = false
+        walkStartedAt = -100
+        anchorLagOffset = .zero
+        springVelocity = .zero
+        lastPhysicsAt = -100
+    }
+
+    func setFollowMode(_ mode: String) {
+        switch mode.lowercased() {
+        case "stay":
+            followMode = .stay
+        case "chase":
+            followMode = .chase
+            isWalkingAway = false
+        default:
+            break
+        }
+    }
+
+    /// 融合步数/活动状态（与耳机 1.5-2.2 Hz 步态互补）。
+    func updateActivityState(isWalking: Bool, stepDelta: Int = 0) {
+        let now = ProcessInfo.processInfo.systemUptime
+        activityWalking = isWalking
+        if stepDelta > 0 {
+            estimatedWalkDistanceM = min(8.0, max(estimatedWalkDistanceM, Float(stepDelta) * 0.68))
+        }
+        if isWalking && !isWalkingAway {
+            isWalkingAway = true
+            walkStartedAt = now
+            if estimatedWalkDistanceM < 1.2 { estimatedWalkDistanceM = 1.4 }
+            onMovingAwayChanged?(true, estimatedWalkDistanceM)
+        } else if !isWalking && isWalkingAway && now - lastStepPeakAt > 1.6 {
+            isWalkingAway = false
+            cadenceStepStreak = 0
+            onMovingAwayChanged?(false, estimatedWalkDistanceM)
+        }
+    }
+
+    /// 复用 CMHeadphoneMotionManager userAcceleration 的轻量 1.5-2.2 Hz（步幅周期 0.45-0.67s）步态检测（手机放桌上也生效）。
+    private func processHeadphoneGait(_ sample: CMDeviceMotion, now: TimeInterval) {
+        let gx = sample.gravity.x, gy = sample.gravity.y, gz = sample.gravity.z
+        let gNorm = sqrt(gx * gx + gy * gy + gz * gz)
+        let ax = sample.userAcceleration.x, ay = sample.userAcceleration.y, az = sample.userAcceleration.z
+        let vertAcc: Double
+        if gNorm > 0.2 {
+            vertAcc = -(ax * gx + ay * gy + az * gz) / gNorm
+        } else {
+            vertAcc = sqrt(ax * ax + ay * ay + az * az)
+        }
+
+        if gaitArmed && vertAcc > 0.075 {
+            gaitArmed = false
+            let dt = now - lastStepPeakAt
+            lastStepPeakAt = now
+            if (0.45...0.67).contains(dt) {
+                cadenceStepStreak += 1
+                let threshold = activityWalking ? 1 : 2
+                if cadenceStepStreak >= threshold {
+                    if !isWalkingAway {
+                        isWalkingAway = true
+                        walkStartedAt = now
+                        estimatedWalkDistanceM = max(estimatedWalkDistanceM, 1.35)
+                    } else {
+                        estimatedWalkDistanceM = min(8.0, estimatedWalkDistanceM + 0.68)
+                    }
+                    onMovingAwayChanged?(true, estimatedWalkDistanceM)
+                }
+            } else if dt > 0.67 {
+                cadenceStepStreak = 1
+            }
+        } else if !gaitArmed && vertAcc < 0.02 {
+            gaitArmed = true
+        }
+
+        if isWalkingAway && !activityWalking && now - lastStepPeakAt > 1.6 {
+            isWalkingAway = false
+            cadenceStepStreak = 0
+            onMovingAwayChanged?(false, estimatedWalkDistanceM)
+        }
     }
 
     func requestCompassWindow(seconds: TimeInterval = 4) {
@@ -97,6 +199,7 @@ final class HeadPose {
         requestCompassWindow(seconds: 3)
         samplePhoneCompass(now: now)
         let worldYaw = freshPhoneYaw(now: now)
+        resetGaitAndLag()
         anchor.anchorRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
         if let saved = anchor.roomWorldYaw {
             UserDefaults.standard.set(saved, forKey: compassKey)
@@ -159,6 +262,8 @@ final class HeadPose {
         guard ensureHeadphoneMotionStarted() else { return }
         if let sample = motion.deviceMotion, sample.timestamp != stamp {
             stamp = sample.timestamp
+            let now = ProcessInfo.processInfo.systemUptime
+            processHeadphoneGait(sample, now: now)
             onMotionSample?(sample)
         }
     }
@@ -173,6 +278,7 @@ final class HeadPose {
         compassReady = false
         tracking = false
         listenerPosition = .zero
+        resetGaitAndLag()
         anchor.resetHeadOffset()
         if gestureMonitoring {
             startGestureTimer()
@@ -199,6 +305,7 @@ final class HeadPose {
             received = now
             let q = sample.attitude.quaternion
             reading = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
+            processHeadphoneGait(sample, now: now)
             onMotionSample?(sample)
         }
         let headsetTracking = motion.isDeviceMotionAvailable && now - received < 0.40
@@ -230,7 +337,31 @@ final class HeadPose {
             targetPos = .zero
         }
         orientation = simd_slerp(orientation, target, 0.14)
-        listenerPosition = simd_mix(listenerPosition, targetPos, SIMD3<Float>(repeating: 0.18))
+        let dt: Float = lastPhysicsAt > 0 ? Float(min(0.1, max(0.004, now - lastPhysicsAt))) : 0.016
+        lastPhysicsAt = now
+        let fwd = orientation.act(SIMD3<Float>(0, 0, -1))
+        let horiz = SIMD3<Float>(fwd.x, 0, fwd.z)
+        let moveDir = simd_length_squared(horiz) > 1e-4 ? simd_normalize(horiz) : SIMD3<Float>(0, 0, -1)
+        let inLagWindow = isWalkingAway && (now - walkStartedAt <= 1.6 || followMode == .stay)
+        if inLagWindow {
+            let cap: Float = followMode == .stay ? 6.0 : 2.2
+            let mag = min(cap, max(simd_length(anchorLagOffset) + 1.15 * dt, estimatedWalkDistanceM * 0.65))
+            anchorLagOffset = moveDir * mag
+            springVelocity = .zero
+        } else if followMode == .chase {
+            // 临界阻尼弹簧平滑追随（约 1-2s 平滑追回身旁，零跳变）
+            let omega: Float = 3.2
+            let accel = -omega * omega * anchorLagOffset - 2.0 * omega * springVelocity
+            springVelocity += accel * dt
+            anchorLagOffset += springVelocity * dt
+            if simd_length_squared(anchorLagOffset) < 1e-5 && simd_length_squared(springVelocity) < 1e-5 {
+                anchorLagOffset = .zero
+                springVelocity = .zero
+                if !isWalkingAway { estimatedWalkDistanceM = 0 }
+            }
+        }
+        let desiredPos = targetPos + anchorLagOffset
+        listenerPosition = simd_mix(listenerPosition, desiredPos, SIMD3<Float>(repeating: 0.22))
         node.listenerPosition = AVAudio3DPoint(x: listenerPosition.x, y: listenerPosition.y, z: listenerPosition.z)
         let forward = orientation.act(SIMD3<Float>(0, 0, -1))
         let up = orientation.act(SIMD3<Float>(0, 1, 0))

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMotion
 import Foundation
 import Intents
@@ -15,6 +16,7 @@ final class LifeStateMonitor {
 
     private let headPose: HeadPose
     private let activityManager = CMMotionActivityManager()
+    private let pedometer = CMPedometer()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "wife.lifestate.motion"
@@ -42,6 +44,9 @@ final class LifeStateMonitor {
     private var sustainedPosture: String?
     private var postureSince: TimeInterval = 0
     private var lastPostureReportAt: TimeInterval = -10_000
+    private var lastPedometerSteps = 0
+    private var lastMovingAwayReportAt: TimeInterval = -100
+    private var movingAwayActive = false
 
     // Device & network state
     private var observers: [NSObjectProtocol] = []
@@ -55,6 +60,9 @@ final class LifeStateMonitor {
     private var bedtimeSettled = false
     private var bedtimeWork: DispatchWorkItem?
     private var lastFocusActive: Bool?
+    private var earbudsConnected = false
+    private var lastEarbudReportAt: TimeInterval = -100
+    private var lastLateNightWakeAt: TimeInterval = -10_000
 
     init(headPose: HeadPose = .shared) {
         self.headPose = headPose
@@ -81,7 +89,24 @@ final class LifeStateMonitor {
         headPose.onMotionSample = { [weak self] sample in
             self?.handleHeadSample(sample)
         }
+        headPose.onMovingAwayChanged = { [weak self] moving, distM in
+            self?.handleMovingAway(moving: moving, distanceM: distM)
+        }
         headPose.setGestureMonitoring(true)
+
+        if CMPedometer.isStepCountingAvailable() {
+            lastPedometerSteps = 0
+            pedometer.startUpdates(from: Date()) { [weak self] data, _ in
+                guard let self, let total = data?.numberOfSteps.intValue else { return }
+                DispatchQueue.main.async {
+                    let delta = max(0, total - self.lastPedometerSteps)
+                    self.lastPedometerSteps = total
+                    if delta > 0 {
+                        self.headPose.updateActivityState(isWalking: true, stepDelta: delta)
+                    }
+                }
+            }
+        }
 
         guard CMMotionActivityManager.isActivityAvailable() else { return }
         let auth = CMMotionActivityManager.authorizationStatus()
@@ -97,6 +122,10 @@ final class LifeStateMonitor {
     private func stopMotionAndHead() {
         headPose.setGestureMonitoring(false)
         headPose.onMotionSample = nil
+        headPose.onMovingAwayChanged = nil
+        pedometer.stopUpdates()
+        lastPedometerSteps = 0
+        movingAwayActive = false
         activityManager.stopActivityUpdates()
         activityCommitWork?.cancel()
         activityCommitWork = nil
@@ -111,6 +140,7 @@ final class LifeStateMonitor {
     private func handleMotionActivity(_ activity: CMMotionActivity) {
         guard motionEnabled, activity.confidence != .low else { return }
         guard let kind = Self.activityKind(activity) else { return }
+        headPose.updateActivityState(isWalking: kind == "walking" || kind == "running")
         let conf = activity.confidence == .high ? "high" : "medium"
         if kind == currentActivity {
             pendingActivity = nil
@@ -153,6 +183,21 @@ final class LifeStateMonitor {
         if a.walking { return "walking" }
         if a.stationary { return "stationary" }
         return nil
+    }
+
+    private func handleMovingAway(moving: Bool, distanceM: Float) {
+        guard motionEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if moving && distanceM >= 1.2 {
+            guard !movingAwayActive || now - lastMovingAwayReportAt >= 8.0 else { return }
+            movingAwayActive = true
+            lastMovingAwayReportAt = now
+            let rounded = Double((distanceM * 10).rounded() / 10)
+            emit(["motion": ["moving_away": true, "distance_m": rounded]])
+        } else if !moving && movingAwayActive {
+            movingAwayActive = false
+            emit(["motion": ["moving_away": false]])
+        }
     }
 
     private func handleHeadSample(_ sample: CMDeviceMotion) {
@@ -239,6 +284,7 @@ final class LifeStateMonitor {
         locked = !UIApplication.shared.isProtectedDataAvailable
         faceDown = device.orientation == .faceDown
         bedtimeSettled = false
+        earbudsConnected = PhoneAudio.shared.stereoHeadphones
         let level = device.batteryLevel
         lowBatteryReported = level >= 0 && level < 0.15
         lastFocusActive = Self.probeFocusActive()
@@ -258,6 +304,9 @@ final class LifeStateMonitor {
         })
         observers.append(center.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.orientationChanged()
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.audioRouteChanged()
         })
 
         evaluateBedtimeTimer()
@@ -323,14 +372,34 @@ final class LifeStateMonitor {
         emitDeviceSnapshot()
     }
 
+    private func audioRouteChanged() {
+        guard deviceEnabled else { return }
+        let nowConnected = PhoneAudio.shared.stereoHeadphones
+        let wasConnected = earbudsConnected
+        earbudsConnected = nowConnected
+        if nowConnected && !wasConnected {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastEarbudReportAt >= 3.0 else { return }
+            lastEarbudReportAt = now
+            emit(["device": ["earbud_connected": true]])
+        }
+    }
+
     private func lockChanged(isLocked: Bool) {
         guard deviceEnabled, isLocked != locked else { return }
+        let wasLocked = locked
         locked = isLocked
         if !locked && bedtimeSettled { bedtimeSettled = false }
         let focus = Self.probeFocusActive()
         lastFocusActive = focus
         evaluateBedtimeTimer()
-        emitDeviceSnapshot()
+        var extra: [String: Any] = [:]
+        let now = ProcessInfo.processInfo.systemUptime
+        if wasLocked && !isLocked && Self.isWeeHours() && now - lastLateNightWakeAt >= 1800.0 {
+            lastLateNightWakeAt = now
+            extra["late_night_wake"] = true
+        }
+        emitDeviceSnapshot(extra: extra)
     }
 
     private func orientationChanged() {
@@ -356,7 +425,7 @@ final class LifeStateMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 900, execute: work)
     }
 
-    private func emitDeviceSnapshot() {
+    private func emitDeviceSnapshot(extra: [String: Any] = [:]) {
         let level = UIDevice.current.batteryLevel
         var device: [String: Any] = [
             "charging": charging,
@@ -373,6 +442,7 @@ final class LifeStateMonitor {
             lastFocusActive = focus
             device["focus_active"] = focus
         }
+        for (k, v) in extra { device[k] = v }
         emit(["device": device])
     }
 
@@ -391,6 +461,11 @@ final class LifeStateMonitor {
     private static func isLateNight(_ date: Date = Date()) -> Bool {
         let hour = Calendar.current.component(.hour, from: date)
         return hour >= 23 || hour < 5
+    }
+
+    private static func isWeeHours(_ date: Date = Date()) -> Bool {
+        let hour = Calendar.current.component(.hour, from: date)
+        return hour >= 0 && hour < 5
     }
 
     /// Safely probes Focus/Do-Not-Disturb status without requiring a restricted entitlement on sideloaded builds.
