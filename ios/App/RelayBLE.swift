@@ -14,7 +14,11 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     var received: ([String: Any]) -> Void = { _ in }
     var connected: () -> Void = {}
     var disconnected: () -> Void = {}
+    /// Optional timestamped connection state callback `(isConnected, unixTimestamp)`.
+    var onConnectionChanged: ((Bool, TimeInterval) -> Void)?
     private(set) var session = false
+    private(set) var lastConnectedAt: TimeInterval?
+    private(set) var lastDisconnectedAt: TimeInterval?
 
     private let vault: Vault
     private var manager: CBPeripheralManager?
@@ -75,8 +79,14 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         close()
     }
 
+    private func ensureAdvertising() {
+        guard let manager, manager.state == .poweredOn, serviceAdded, central == nil, !manager.isAdvertising else { return }
+        manager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID]])
+    }
+
     private func close() {
         let hadCentral = central != nil
+        let hadSession = session
         central = nil
         session = false
         sessionToken &+= 1
@@ -94,7 +104,13 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
         sent = 0
         window = ReplayWindow()
         audioBadCount = 0
-        if hadCentral { disconnected() }
+        if hadCentral || hadSession {
+            let ts = Date().timeIntervalSince1970
+            lastDisconnectedAt = ts
+            disconnected()
+            onConnectionChanged?(false, ts)
+        }
+        ensureAdvertising()
     }
 
     private static func uint64(_ bytes: Data) -> UInt64 {
@@ -110,7 +126,10 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
     }
 
     private func tick() {
-        guard session else { return }
+        guard session else {
+            if central == nil { ensureAdvertising() }
+            return
+        }
         if ProcessInfo.processInfo.systemUptime - lastInbound > 8 { close(); return }
         send(RelayRecord(.control, route: route, payload: JSON.data(["action": "ping"])))
     }
@@ -217,7 +236,10 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
                    body["action"] as? String == "offer", body["messages"] as? Bool == true {
                     route = parsed.route
                     session = true
+                    let ts = Date().timeIntervalSince1970
+                    lastConnectedAt = ts
                     connected()
+                    onConnectionChanged?(true, ts)
                 }
             }
             return true
@@ -262,7 +284,10 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
             close()
             return
         }
-        guard !serviceAdded else { return }
+        guard !serviceAdded else {
+            ensureAdvertising()
+            return
+        }
         let rx = CBMutableCharacteristic(type: Self.ctrlRXUUID, properties: [.write], value: nil, permissions: [.writeable])
         let tx = CBMutableCharacteristic(type: Self.ctrlTXUUID, properties: [.notify], value: nil, permissions: [.readable])
         let audio = CBMutableCharacteristic(type: Self.audioRXUUID, properties: [.writeWithoutResponse], value: nil,
@@ -281,13 +306,14 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
             serviceAdded = false
             return
         }
-        peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID]])
+        ensureAdvertising()
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         guard peripheral === manager, characteristic.uuid == Self.ctrlTXUUID else { return }
         if self.central != nil { close() }
         self.central = central
+        self.lastInbound = ProcessInfo.processInfo.systemUptime
         let token = sessionToken
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, self.sessionToken == token, self.inbound == nil else { return }

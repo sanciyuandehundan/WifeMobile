@@ -563,3 +563,145 @@ async def test_mobile_life_state_forwards_moving_away_and_micro_presence(her):
             "earbud_connected": True,
         }),
     ]
+
+
+async def test_ble_returned_room_threshold_cooldown_and_usb_exclusion(her, monkeypatch):
+    device = Device(b"ble00001", "iPhone", b"k" * 32, 0)
+    now = [10000.0]
+    monkeypatch.setattr(her, "_now", lambda: now[0])
+
+    def fake_ble():
+        sent = []
+        return NS(device=device, closed=False, session=True, sent=sent, message=sent.append)
+
+    def fake_usb():
+        sent = []
+        return NS(device=device, closed=False, session=True, sent=sent, message=sent.append)
+
+    # 1. Initial connect -> disconnect -> reconnect after 899s (< 15m): must NOT trigger
+    wire1 = fake_ble()
+    her._bluetooth(wire1, True)
+    now[0] += 10.0
+    her._bluetooth(wire1, False)
+    now[0] += 899.0
+    wire2 = fake_ble()
+    her._bluetooth(wire2, True)
+    await settle()
+    assert her.client.asked == []
+
+    # 2. Disconnect -> reconnect after 1200s (20m >= 15m): MUST trigger away_minutes=20
+    her._bluetooth(wire2, False)
+    now[0] += 1200.0
+    wire3 = fake_ble()
+    her._bluetooth(wire3, True)
+    await settle()
+    assert her.client.asked == [
+        ("mobile.life_state", {
+            "session": device.dev.hex(),
+            "ts": now[0],
+            "ble_returned_room": {"away_minutes": 20},
+        }),
+    ]
+
+    # 3. USB stays connected during a 1800s BLE gap: must NOT false-trigger
+    her.client.asked.clear()
+    usb = fake_usb()
+    her._usb(usb, True)
+    her._bluetooth(wire3, False)
+    now[0] += 1800.0
+    wire4 = fake_ble()
+    her._bluetooth(wire4, True)
+    await settle()
+    assert her.client.asked == []
+
+    # 4. USB unplugged, BLE disconnects >= 15m, reconnects after cooldown -> triggers again
+    her._usb(usb, False)
+    her._bluetooth(wire4, False)
+    now[0] += 960.0
+    wire5 = fake_ble()
+    her._bluetooth(wire5, True)
+    await settle()
+    assert her.client.asked == [
+        ("mobile.life_state", {
+            "session": device.dev.hex(),
+            "ts": now[0],
+            "ble_returned_room": {"away_minutes": 16},
+        }),
+    ]
+
+
+async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerates_malformed(her):
+    phone, link = Device(b"life0003", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+
+    # Full valid micro-motion, device cues, and barometer stairs
+    link.on_message({
+        "type": "life_state",
+        "ts": 1733602000.0,
+        "head": {"micro_motion": "chair_lean_back"},
+        "device": {
+            "dark_room_screen": True,
+            "single_earbud_off": True,
+            "phone_above_face": True,
+            "charger_event": "plugged_bedtime",
+        },
+        "motion": {"stairs_climbed_floors": 4},
+    })
+    # Top-level event variants
+    link.on_message({
+        "type": "life_state",
+        "ts": 1733602010.0,
+        "micro_motion": "rhythmic_bob",
+        "single_earbud_off": True,
+        "charger_event": "unplugged_morning",
+        "stairs_climbed_floors": 3,
+    })
+    # Mixed valid + malformed fields: invalid fields stripped, valid ones still forwarded
+    link.on_message({
+        "type": "life_state",
+        "ts": "not-a-timestamp",
+        "head": {"micro_motion": "bed_tossing"},
+        "device": {
+            "dark_room_screen": "yes",
+            "single_earbud_off": 1,
+            "phone_above_face": True,
+            "charger_event": "",
+        },
+        "motion": {"stairs_climbed_floors": "bad"},
+    })
+    # Entirely malformed payload: safely ignored without error
+    link.on_message({
+        "type": "life_state",
+        "head": {"micro_motion": 123},
+        "device": {"dark_room_screen": "nope", "charger_event": None},
+        "motion": {"stairs_climbed_floors": True},
+    })
+    await settle()
+
+    assert her.client.asked == [
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "ts": 1733602000.0,
+            "head": {"micro_motion": "chair_lean_back"},
+            "device": {
+                "dark_room_screen": True,
+                "single_earbud_off": True,
+                "phone_above_face": True,
+                "charger_event": "plugged_bedtime",
+            },
+            "motion": {"stairs_climbed_floors": 4},
+        }),
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "ts": 1733602010.0,
+            "single_earbud_off": True,
+            "micro_motion": "rhythmic_bob",
+            "charger_event": "unplugged_morning",
+            "stairs_climbed_floors": 3,
+        }),
+        ("mobile.life_state", {
+            "session": phone.dev.hex(),
+            "head": {"micro_motion": "bed_tossing"},
+            "device": {"phone_above_face": True},
+        }),
+    ]

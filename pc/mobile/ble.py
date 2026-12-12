@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from typing import Callable
 
 from .relay_wire import LENGTH, MAX_RECORD
 
@@ -21,6 +23,8 @@ AUDIO_RX_UUID = "7b5c9f13-3e4a-4b2c-9d61-57494645424c"  # PC -> iPhone audio dat
 
 DEFAULT_CHUNK = 20
 MAX_CTRL_CHUNK = 244
+DISCONNECT_TIMEOUT = 3.0
+STOP_NOTIFY_TIMEOUT = 1.5
 
 
 def available() -> bool:
@@ -61,7 +65,8 @@ class FrameBuffer:
 
 
 class BLEConnection:
-    def __init__(self, client, ctrl_rx, audio_rx, ctrl_tx):
+    def __init__(self, client, ctrl_rx, audio_rx, ctrl_tx, *,
+                 on_disconnect: Callable[[float], None] | None = None):
         self._client = client
         self._ctrl_rx = ctrl_rx
         self._audio_rx = audio_rx
@@ -71,6 +76,10 @@ class BLEConnection:
         self._incoming: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
         self._closed = False
         self._disconnected = False
+        self._on_disconnect_cb = on_disconnect
+        self.connected_at: float = time.time()
+        self.disconnected_at: float | None = None
+
     @property
     def max_audio_size(self) -> int:
         return max(DEFAULT_CHUNK, self._audio_rx.max_write_without_response_size)
@@ -82,7 +91,10 @@ class BLEConnection:
     def _on_notify(self, _sender, data: bytearray) -> None:
         if self._closed:
             return
-        self._loop.call_soon_threadsafe(self._feed_chunk, bytes(data))
+        try:
+            self._loop.call_soon_threadsafe(self._feed_chunk, bytes(data))
+        except RuntimeError:
+            pass
 
     def _feed_chunk(self, chunk: bytes) -> None:
         if self._closed:
@@ -100,12 +112,19 @@ class BLEConnection:
                 return
 
     def _on_disconnect(self, _client) -> None:
-        self._loop.call_soon_threadsafe(self._signal_close)
+        try:
+            self._loop.call_soon_threadsafe(self._signal_close)
+        except RuntimeError:
+            pass
 
     def _signal_close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self.disconnected_at is None:
+            self.disconnected_at = time.time()
+        cb = self._on_disconnect_cb
+        self._on_disconnect_cb = None
         while self._incoming.full():
             try:
                 self._incoming.get_nowait()
@@ -115,6 +134,11 @@ class BLEConnection:
             self._incoming.put_nowait(None)
         except asyncio.QueueFull:
             pass
+        if cb is not None:
+            try:
+                cb(self.disconnected_at)
+            except Exception:
+                logger.debug("BLE 断连回调异常", exc_info=True)
 
     async def write_ctrl(self, data: bytes, *, between_chunks=None) -> None:
         if self.closed:
@@ -151,8 +175,12 @@ class BLEConnection:
         self._disconnected = True
         try:
             if getattr(self._client, "is_connected", False):
-                await self._client.disconnect()
-        except (OSError, BleakError, TypeError):
+                try:
+                    await asyncio.wait_for(self._client.stop_notify(self._ctrl_tx), timeout=STOP_NOTIFY_TIMEOUT)
+                except (OSError, BleakError, TypeError, asyncio.TimeoutError):
+                    pass
+                await asyncio.wait_for(self._client.disconnect(), timeout=DISCONNECT_TIMEOUT)
+        except (OSError, BleakError, TypeError, asyncio.TimeoutError):
             pass
 
     def close(self) -> None:
@@ -164,7 +192,8 @@ class BLEConnection:
                 pass
 
 
-async def connect(device, *, timeout: float = 6.0) -> BLEConnection:
+async def connect(device, *, timeout: float = 6.0,
+                  on_disconnect: Callable[[float], None] | None = None) -> BLEConnection:
     if not available():
         raise OSError("未安装蓝牙支持库 bleak")
     conn_ref: list[BLEConnection] = []
@@ -182,14 +211,14 @@ async def connect(device, *, timeout: float = 6.0) -> BLEConnection:
         audio_rx = client.services.get_characteristic(AUDIO_RX_UUID)
         if ctrl_rx is None or ctrl_tx is None or audio_rx is None:
             raise OSError("设备缺少 Wife 蓝牙音频中转特征")
-        conn = BLEConnection(client, ctrl_rx, audio_rx, ctrl_tx)
+        conn = BLEConnection(client, ctrl_rx, audio_rx, ctrl_tx, on_disconnect=on_disconnect)
         conn_ref.append(conn)
         await client.start_notify(ctrl_tx, conn._on_notify)
         return conn
     except BaseException:
         try:
-            if client.is_connected:
-                await client.disconnect()
-        except (OSError, BleakError):
+            if getattr(client, "is_connected", False):
+                await asyncio.wait_for(client.disconnect(), timeout=DISCONNECT_TIMEOUT)
+        except (OSError, BleakError, asyncio.TimeoutError):
             pass
         raise

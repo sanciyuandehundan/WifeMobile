@@ -6,7 +6,17 @@ import WifeLink
 final class HeadPose {
     static let shared = HeadPose()
 
-    enum Profile: String, CaseIterable { case desk = "桌前", bed = "床上" }
+    enum Profile: String, CaseIterable {
+        case desk = "desk"
+        case bed = "bed"
+
+        var displayName: String {
+            switch self {
+            case .desk: return "坐姿基准"
+            case .bed: return "躺姿基准"
+            }
+        }
+    }
     enum FollowMode: String { case chase, stay }
 
     var onMotionSample: ((CMDeviceMotion) -> Void)?
@@ -46,10 +56,30 @@ final class HeadPose {
 
     var activeRoute: Int { route2Provider?.isTracking6DoF == true ? 2 : 1 }
     var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil || route2Provider?.hasPersistedRoomAnchor == true }
+    var isAudioActive: Bool { audioActive }
+    var isWalking: Bool { isWalkingAway || activityWalking }
+    /// 相对正向锚点的水平偏航角（度）：向右看（+x）为正角度 `"right"`，向左看（-x）为负角度 `"left"`。
+    var currentRelativeYawDegrees: Float? {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard motion.isDeviceMotionAvailable, now - received < 0.40, let reading else {
+            return nil
+        }
+        if let provider = route2Provider, provider.isTracking6DoF {
+            return Self.relativeYawDegrees(from: orientation)
+        }
+        guard anchor.hasHeadOffset else { return nil }
+        return Self.relativeYawDegrees(from: anchor.orientation(head: reading))
+    }
+
+    /// 将房间坐标系四元数换算为相对正前方（-Z）的水平偏航角（度，右正 +x / 左负 -x）。
+    static func relativeYawDegrees(from oriented: simd_quatf) -> Float {
+        let yawRad = WorldAnchor.wrapAngle(-WorldAnchor.horizontalYaw(oriented))
+        return yawRad * 180.0 / .pi
+    }
 
     init() { load() }
 
-    private var compassKey: String { "relayRoomWorldYaw-" + (profile == .desk ? "desk" : "bed") }
+    private var compassKey: String { "relayRoomWorldYaw-" + profile.rawValue }
 
     private func load() {
         let saved = UserDefaults.standard.object(forKey: compassKey) as? NSNumber
@@ -230,6 +260,9 @@ final class HeadPose {
             if !audioActive {
                 motion.stopDeviceMotionUpdates()
                 stamp = -1
+                reading = nil
+                received = -100
+                anchor.resetHeadOffset()
             }
         }
     }
@@ -263,6 +296,13 @@ final class HeadPose {
         if let sample = motion.deviceMotion, sample.timestamp != stamp {
             stamp = sample.timestamp
             let now = ProcessInfo.processInfo.systemUptime
+            received = now
+            let q = sample.attitude.quaternion
+            let audioQuat = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
+            reading = audioQuat
+            if !anchor.hasHeadOffset {
+                anchor.seedIfNeeded(headYaw: WorldAnchor.horizontalYaw(audioQuat), phoneWorldYaw: freshPhoneYaw(now: now))
+            }
             processHeadphoneGait(sample, now: now)
             onMotionSample?(sample)
         }
@@ -272,6 +312,7 @@ final class HeadPose {
         audioActive = false
         route2Provider?.stopAnchorSession()
         stopPhoneCompass()
+        reading = nil
         received = -100
         phoneYaw = nil
         phoneYawAt = -100
@@ -304,7 +345,14 @@ final class HeadPose {
             stamp = sample.timestamp
             received = now
             let q = sample.attitude.quaternion
-            reading = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
+            let audioQuat = WorldAnchor.audioQuaternion(x: Float(q.x), y: Float(q.y), z: Float(q.z), w: Float(q.w))
+            reading = audioQuat
+            if !anchor.hasHeadOffset {
+                if anchor.roomWorldYaw != nil && freshPhoneYaw(now: now) == nil && !phoneMotion.isDeviceMotionActive {
+                    requestCompassWindow(seconds: 3)
+                }
+                anchor.seedIfNeeded(headYaw: WorldAnchor.horizontalYaw(audioQuat), phoneWorldYaw: freshPhoneYaw(now: now))
+            }
             processHeadphoneGait(sample, now: now)
             onMotionSample?(sample)
         }

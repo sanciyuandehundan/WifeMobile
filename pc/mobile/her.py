@@ -5,7 +5,9 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
+import time
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,8 @@ ASR_URL = "ws://127.0.0.1:9881/v1/mic/remote?name=%E6%89%8B%E6%9C%BA"     # name
 ASR_PHONE_SPEAKER_URL = "http://127.0.0.1:9881/v1/speaker/phone"
 TOPICS = ["reply.delta", "reply.final", "reply.cancel", "presence", "share", "message", "mobile.haptic"]
 TURN_SECONDS = 130
+BLE_RETURN_AWAY_SECONDS = 900.0
+BLE_RETURN_COOLDOWN_SECONDS = 300.0
 # 写入她输入中【附属应用】的位置上下文
 ON_PHONE = {"他在哪": "在用手机和她说话"}
 OUT = {"他在哪": "不在电脑前，在用手机和她说话"}
@@ -51,6 +55,9 @@ class Phone:
     sleep: bool = False
     voice_replies: bool = False
     ble_waiting: str | None = None
+    ble_connected_at: float | None = None
+    ble_disconnected_at: float | None = None
+    ble_return_reported_at: float = 0.0
 
     @property
     def usb_connected(self) -> bool:
@@ -159,11 +166,15 @@ class Her:
         if self.card:
             session.message(self.card)
 
+    def _now(self) -> float:
+        return time.time()
+
     def _usb(self, wire: USB, on: bool) -> None:
         if on:
             phone = self._phone(wire.device)
             phone.usb = wire
             phone.ble_waiting = None
+            phone.ble_disconnected_at = None
             wire.message(self._state())
             if self.here is not None:
                 wire.message(self.here())
@@ -180,8 +191,19 @@ class Her:
     def _bluetooth(self, wire: BLE, on: bool) -> None:
         if on:
             phone = self._phone(wire.device)
+            now = self._now()
+            disconnected_at = phone.ble_disconnected_at
             phone.bluetooth = wire
+            phone.ble_connected_at = now
+            phone.ble_disconnected_at = None
             phone.ble_waiting = None
+            if not phone.usb_connected and disconnected_at is not None:
+                elapsed_s = now - disconnected_at
+                if (elapsed_s >= BLE_RETURN_AWAY_SECONDS
+                        and now - phone.ble_return_reported_at >= BLE_RETURN_COOLDOWN_SECONDS):
+                    phone.ble_return_reported_at = now
+                    away_minutes = max(1, round(elapsed_s / 60.0))
+                    asyncio.create_task(self._emit_ble_returned_room(phone, away_minutes, ts=now))
             if not phone.usb_connected and not phone.wireless:
                 wire.message(self._state())
                 if self.here is not None:
@@ -190,8 +212,22 @@ class Her:
             phone = self.phones.get(wire.device.dev)
             if phone is not None and phone.bluetooth is wire:
                 phone.bluetooth = None
+                phone.ble_disconnected_at = None if phone.usb_connected else self._now()
                 self._listen()
         self.changed()
+
+    async def _emit_ble_returned_room(self, phone: Phone, away_minutes: int, *, ts: float) -> None:
+        if self.client is None:
+            return
+        try:
+            body = {
+                "session": phone.device.dev.hex(),
+                "ts": float(ts),
+                "ble_returned_room": {"away_minutes": int(away_minutes)},
+            }
+            await asyncio.to_thread(self.client.request, "mobile.life_state", body, timeout=5)
+        except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
+            logger.debug("蓝牙近场回屋事件没能送达：%s", exc)
 
     def _wire_message(self, wire: USB | BLE, message: dict) -> None:
         phone = self.phones.get(wire.device.dev)
@@ -362,9 +398,11 @@ class Her:
         seen = []
         if kind == "photo":
             try:
-                looked = (await asyncio.to_thread(client.request, "see", {"about": "他用手机拍了发给她的照片"},
-                                                  upload=unb64(item["jpeg"]), timeout=60))["text"]
-                seen = [f"他从手机发来一张照片：{looked}"]
+                resp = await asyncio.to_thread(client.request, "see", {"about": "他用手机拍了发给她的照片"},
+                                               upload=unb64(item["jpeg"]), timeout=60)
+                raw_text = resp.get("text") if isinstance(resp, dict) else ""
+                desc = (raw_text or "").strip()
+                seen = [f"他从手机发来一张照片：{desc}" if desc else "他从手机发来一张照片"]
             except WifeError:
                 seen = ["他从手机发来一张照片，她现在看不了图片"]
             text = "[照片]" + str(item.get("text") or "")
@@ -734,27 +772,90 @@ class Her:
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug("手机健康作息数据没能送达：%s", exc)
 
+    @staticmethod
+    def _parse_positive_int(value) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            if not math.isfinite(value):
+                return None
+            iv = int(round(value))
+            return iv if iv > 0 else None
+        return None
+
+    @staticmethod
+    def _sanitize_life_section(key: str, section: dict) -> dict:
+        clean = dict(section)
+        if key == "head" and "micro_motion" in clean:
+            val = clean["micro_motion"]
+            if isinstance(val, str) and val.strip():
+                clean["micro_motion"] = val.strip()
+            else:
+                clean.pop("micro_motion", None)
+        elif key == "device":
+            for bkey in ("dark_room_screen", "single_earbud_off", "phone_above_face"):
+                if bkey in clean and not isinstance(clean[bkey], bool):
+                    clean.pop(bkey, None)
+            if "charger_event" in clean:
+                val = clean["charger_event"]
+                if isinstance(val, str) and val.strip():
+                    clean["charger_event"] = val.strip()
+                else:
+                    clean.pop("charger_event", None)
+        elif key == "motion" and "stairs_climbed_floors" in clean:
+            floors = Her._parse_positive_int(clean["stairs_climbed_floors"])
+            if floors is not None:
+                clean["stairs_climbed_floors"] = floors
+            else:
+                clean.pop("stairs_climbed_floors", None)
+        return clean
+
     async def _life_state(self, phone: Phone, message: dict) -> None:
-        if self.client is None:
+        if self.client is None or not isinstance(message, dict):
             return
         try:
             body: dict = {"session": phone.device.dev.hex()}
-            if message.get("ts") is not None:
-                body["ts"] = float(message["ts"])
+            raw_ts = message.get("ts")
+            if raw_ts is not None and not isinstance(raw_ts, bool):
+                try:
+                    ts_val = float(raw_ts)
+                    if math.isfinite(ts_val):
+                        body["ts"] = ts_val
+                except (ValueError, TypeError):
+                    pass
             has_section = False
             for key in ("network", "motion", "head", "device"):
                 section = message.get(key)
                 if isinstance(section, dict) and section:
-                    body[key] = section
-                    has_section = True
+                    cleaned = self._sanitize_life_section(key, section)
+                    if cleaned:
+                        body[key] = cleaned
+                        has_section = True
             if "moving_away" in message and message["moving_away"] is not None:
                 ma = message["moving_away"]
                 if isinstance(ma, (bool, int, float, dict)):
                     body["moving_away"] = ma
                     has_section = True
-            for ev_key in ("earbud_connected", "late_night_wake"):
+            for ev_key in ("earbud_connected", "late_night_wake",
+                           "dark_room_screen", "single_earbud_off", "phone_above_face"):
                 if message.get(ev_key) is True:
                     body[ev_key] = True
+                    has_section = True
+            for str_key in ("micro_motion", "charger_event"):
+                val = message.get(str_key)
+                if isinstance(val, str) and val.strip():
+                    body[str_key] = val.strip()
+                    has_section = True
+            if "stairs_climbed_floors" in message:
+                floors = self._parse_positive_int(message.get("stairs_climbed_floors"))
+                if floors is not None:
+                    body["stairs_climbed_floors"] = floors
+                    has_section = True
+            br = message.get("ble_returned_room")
+            if isinstance(br, dict):
+                away_m = self._parse_positive_int(br.get("away_minutes"))
+                if away_m is not None:
+                    body["ble_returned_room"] = {"away_minutes": away_m}
                     has_section = True
             if not has_section:
                 return

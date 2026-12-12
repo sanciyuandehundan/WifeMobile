@@ -26,6 +26,24 @@ struct RoomScript: Decodable {
     let reverb: Float
     let roomMeters: [Float]
 
+    private enum CodingKeys: String, CodingKey {
+        case rate, start, frames, voiceFrames, moveFrames, positions, events, contact, reverb, roomMeters
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rate = try c.decode(Int.self, forKey: .rate)
+        start = try c.decode(Int.self, forKey: .start)
+        frames = try c.decode(Int.self, forKey: .frames)
+        voiceFrames = try c.decode(Int.self, forKey: .voiceFrames)
+        moveFrames = try c.decode(Int.self, forKey: .moveFrames)
+        positions = try c.decode([[Float]].self, forKey: .positions)
+        events = try c.decode([Event].self, forKey: .events)
+        contact = try c.decodeIfPresent([Int].self, forKey: .contact)
+        reverb = try c.decodeIfPresent(Float.self, forKey: .reverb) ?? 0.0
+        roomMeters = try c.decodeIfPresent([Float].self, forKey: .roomMeters) ?? []
+    }
+
     static func world(_ position: [Float]) -> SIMD3<Float> {
         position.count == 3 ? SIMD3(position[0], position[2], -position[1]) : SIMD3(0.4, 0, -0.4)
     }
@@ -168,9 +186,8 @@ final class RelayMixer {
         }
         let engine = audio.engine
         limiter = effect
-        environment.reverbParameters.enable = true
-        environment.reverbParameters.loadFactoryReverbPreset(.mediumRoom)
-        environment.reverbParameters.level = -12
+        environment.reverbParameters.enable = false
+        environment.reverbParameters.level = 0.0
         environment.distanceAttenuationParameters.referenceDistance = 0.3
         environment.distanceAttenuationParameters.maximumDistance = 8
         engine.attach(environment)
@@ -183,12 +200,13 @@ final class RelayMixer {
             lane.node.volume = 0
         }
         wife.node.renderingAlgorithm = .HRTF
-        wife.node.reverbBlend = 0
+        wife.node.reverbBlend = 0.0
         wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
         for node in foleyNodes {
             engine.attach(node)
             engine.connect(node, to: environment, format: wife.format)
             node.renderingAlgorithm = .HRTF
+            node.reverbBlend = 0.0
         }
         engine.connect(environment, to: mix, format: media.format)
         engine.connect(mix, to: effect, format: media.format)
@@ -366,7 +384,9 @@ final class RelayMixer {
             foley.removeAll { $0.key == stream.id }
         }
         if track == .wife {
-            wife.node.reverbBlend = 0
+            environment.reverbParameters.enable = false
+            wife.node.reverbBlend = 0.0
+            for node in foleyNodes { node.reverbBlend = 0.0 }
             wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
         }
         _ = ring_clear(stream.lane.ring)
@@ -386,10 +406,19 @@ final class RelayMixer {
                 if voice.scriptAt != sheet.at {
                     voice.scriptAt = sheet.at
                     voice.playedEvents.removeAll()
-                    let room = sheet.script.roomMeters.first ?? 4
-                    environment.reverbParameters.loadFactoryReverbPreset(room < 3.5 ? .smallRoom : .mediumRoom)
-                    environment.reverbParameters.level = -12
-                    wife.node.reverbBlend = min(0.35, max(0, sheet.script.reverb))
+                    if sheet.script.reverb <= 0.0001 {
+                        environment.reverbParameters.enable = false
+                        wife.node.reverbBlend = 0.0
+                        for node in foleyNodes { node.reverbBlend = 0.0 }
+                    } else {
+                        let room = sheet.script.roomMeters.first ?? 4
+                        environment.reverbParameters.enable = true
+                        environment.reverbParameters.loadFactoryReverbPreset(room < 3.5 ? .smallRoom : .mediumRoom)
+                        environment.reverbParameters.level = -12
+                        let blend = min(0.35, max(0.0, sheet.script.reverb))
+                        wife.node.reverbBlend = blend
+                        for node in foleyNodes { node.reverbBlend = blend }
+                    }
                 }
                 let sample = Int(Double(voice.played - sheet.at) * Double(sheet.script.rate) / sceneRate)
                 let position = sheet.script.position(sample, head: pose.orientation)

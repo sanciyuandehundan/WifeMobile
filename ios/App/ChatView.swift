@@ -219,9 +219,9 @@ private struct ComputerAudioView: View {
                             .font(.footnote).foregroundStyle(P.muted)
                     }
                     Card {
-                        Heading("她在房间里")
+                        Heading("她在身边")
                         Picker("位置", selection: $relay.profile) {
-                            ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.displayName).tag($0) }
                         }
                         .pickerStyle(.segmented)
                         Text(relay.tracking

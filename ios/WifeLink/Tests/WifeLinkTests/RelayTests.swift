@@ -104,9 +104,117 @@ final class RelayTests: XCTestCase {
         let orientedEast = anchor.orientation(head: headReconnected)
         XCTAssertEqual(WorldAnchor.horizontalYaw(orientedEast), -.pi / 2, accuracy: 1e-4)
 
-        let tilted = simd_quatf(angle: -1.2, axis: SIMD3<Float>(0, 1, 0))
-            * simd_quatf(angle: 0.3, axis: SIMD3<Float>(1, 0, 0))
+        let tiltedYaw = simd_quatf(angle: -1.2, axis: SIMD3<Float>(0, 1, 0))
+        let tiltedPitch = simd_quatf(angle: 0.3, axis: SIMD3<Float>(1, 0, 0))
+        let tilted = tiltedYaw * tiltedPitch
         let forward = anchor.orientation(head: tilted).act(SIMD3<Float>(0, 0, -1))
         XCTAssertEqual(forward.y, sinf(0.3), accuracy: 1e-4)
+    }
+
+    func testHeadTurnTrajectoryRightHoldShakeRejectAndCenterReturn() {
+        // 1. Verify WorldAnchor horizontal yaw sign convention: +x right -> positive degrees, -x left -> negative degrees
+        let right32Rad = Float(32.0 * Double.pi / 180.0)
+        let lookRightQuat = simd_quatf(angle: -right32Rad, axis: SIMD3<Float>(0, 1, 0))
+        let rightYawDeg = WorldAnchor.wrapAngle(-WorldAnchor.horizontalYaw(lookRightQuat)) * 180.0 / .pi
+        XCTAssertEqual(rightYawDeg, 32.0, accuracy: 0.2)
+
+        let lookLeftQuat = simd_quatf(angle: right32Rad, axis: SIMD3<Float>(0, 1, 0))
+        let leftYawDeg = WorldAnchor.wrapAngle(-WorldAnchor.horizontalYaw(lookLeftQuat)) * 180.0 / .pi
+        XCTAssertEqual(leftYawDeg, -32.0, accuracy: 0.2)
+
+        // 2. Trajectory state machine matching LifeStateMonitor.detectHeadTurn thresholds
+        struct TurnEvent: Equatable {
+            let dir: String
+            let yawDeg: Int
+        }
+        struct HeadTurnStateMachine {
+            var turnCandidateDir: String?
+            var turnCandidateSince: TimeInterval?
+            var reportedTurnDir: String?
+            var lastTurnDir: String?
+            var lastTurnReportAt: TimeInterval = -100
+            var centerCandidateSince: TimeInterval?
+            var lastShakeSuppressAt: TimeInterval = -100
+
+            mutating func notifyShake(at now: TimeInterval) {
+                lastShakeSuppressAt = now
+                turnCandidateDir = nil
+                turnCandidateSince = nil
+                centerCandidateSince = nil
+            }
+
+            mutating func sample(yawDeg: Float, yawRate: Double, at now: TimeInterval) -> TurnEvent? {
+                if now - lastShakeSuppressAt < 1.2 || abs(yawRate) > 1.5 {
+                    turnCandidateDir = nil
+                    turnCandidateSince = nil
+                    centerCandidateSince = nil
+                    return nil
+                }
+                let absYaw = abs(yawDeg)
+                if absYaw >= 24.0 {
+                    centerCandidateSince = nil
+                    let dir = yawDeg > 0 ? "right" : "left"
+                    if turnCandidateDir != dir {
+                        turnCandidateDir = dir
+                        turnCandidateSince = now
+                        return nil
+                    }
+                    if let since = turnCandidateSince, now - since >= 0.40 {
+                        let sameDirCooling = (lastTurnDir == dir) && (now - lastTurnReportAt < 4.0)
+                        if !sameDirCooling && reportedTurnDir != dir {
+                            reportedTurnDir = dir
+                            lastTurnDir = dir
+                            lastTurnReportAt = now
+                            return TurnEvent(dir: dir, yawDeg: Int(yawDeg.rounded()))
+                        }
+                    }
+                } else if absYaw <= 10.0 {
+                    turnCandidateDir = nil
+                    turnCandidateSince = nil
+                    guard reportedTurnDir != nil else {
+                        centerCandidateSince = nil
+                        return nil
+                    }
+                    if centerCandidateSince == nil {
+                        centerCandidateSince = now
+                    } else if let since = centerCandidateSince, now - since >= 0.35 {
+                        reportedTurnDir = nil
+                        centerCandidateSince = nil
+                        return TurnEvent(dir: "center", yawDeg: Int(yawDeg.rounded()))
+                    }
+                } else {
+                    turnCandidateDir = nil
+                    turnCandidateSince = nil
+                    centerCandidateSince = nil
+                }
+                return nil
+            }
+        }
+
+        var sm = HeadTurnStateMachine()
+
+        // Steady right turn 32° held >= 0.40s emits "right" with yaw_deg == 32
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.2, at: 10.00))
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.1, at: 10.25))
+        XCTAssertEqual(sm.sample(yawDeg: 32.0, yawRate: 0.05, at: 10.45), TurnEvent(dir: "right", yawDeg: 32))
+        // Holding right does not spam duplicate events
+        XCTAssertNil(sm.sample(yawDeg: 33.0, yawRate: 0.0, at: 11.00))
+
+        // Return to center (|yaw| <= 10°) held >= 0.35s emits "center" once
+        XCTAssertNil(sm.sample(yawDeg: 4.0, yawRate: 0.2, at: 11.50))
+        XCTAssertNil(sm.sample(yawDeg: 2.0, yawRate: 0.1, at: 11.75))
+        XCTAssertEqual(sm.sample(yawDeg: 1.0, yawRate: 0.05, at: 11.90), TurnEvent(dir: "center", yawDeg: 1))
+        XCTAssertNil(sm.sample(yawDeg: 0.0, yawRate: 0.0, at: 12.50))
+
+        // Same-direction right turn within 4.0s cooldown does not re-emit
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.1, at: 13.00))
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.05, at: 13.50))
+
+        // Rapid alternating shake must never falsely trigger turn_dir
+        sm.notifyShake(at: 20.00)
+        XCTAssertNil(sm.sample(yawDeg: 35.0, yawRate: 2.2, at: 20.05))
+        XCTAssertNil(sm.sample(yawDeg: -35.0, yawRate: -2.4, at: 20.25))
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.1, at: 20.60))
+        XCTAssertNil(sm.sample(yawDeg: 32.0, yawRate: 0.05, at: 21.05))
     }
 }
