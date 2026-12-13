@@ -27,7 +27,7 @@ def clip(seconds: float = 0.5, rate: int = 32000) -> bytes:
 
 class Wife:
     def __init__(self) -> None:
-        self.asked, self.uploads, self.subscribed, self.master = [], [], [], True
+        self.asked, self.uploads, self.subscribed, self.finished, self.master = [], [], [], [], True
         self.sleeping = False
         self.heard = "我到家了"
 
@@ -54,8 +54,8 @@ class Wife:
     def subscribe(self, **options):
         self.subscribed.append(options)
 
-    def playback_finished(self, stream_id, played):
-        pass
+    def playback_finished(self, stream_id, played, **opts):
+        self.finished.append((stream_id, played, opts))
 
 
 def session():
@@ -474,7 +474,7 @@ async def test_mobile_health_and_life_state_forward_non_empty_sections(her):
 async def test_sync_health_forwards_sensory_gates_to_phone_state(her):
     phone, link = Device(b"gates001", "iPhone", b"k" * 32, 0), session()
     her.connected(link, phone)
-    assert "gates" not in link.sent[-1]
+    assert link.sent[-1]["gates"] == Her._DEFAULT_DENY_GATES
 
     gates = {
         "camera": False,
@@ -706,3 +706,49 @@ async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerate
             "device": {"phone_above_face": True},
         }),
     ]
+
+
+async def test_state_always_sends_default_deny_gates_when_asleep_or_gates_none(her):
+    # 1. awake=True but gates=None -> fail-closed default deny gates
+    her.awake = True
+    her.gates = None
+    state = her._state()
+    assert state["gates"] == Her._DEFAULT_DENY_GATES
+    assert state["gates"] is not Her._DEFAULT_DENY_GATES
+
+    # 2. awake=False with gates previously populated -> still fail-closed default deny gates
+    her.gates = {k: True for k in Her._DEFAULT_DENY_GATES}
+    her.awake = False
+    asleep_state = her._state()
+    assert asleep_state["awake"] is False
+    assert asleep_state["gates"] == Her._DEFAULT_DENY_GATES
+
+    # 3. awake=False and gates=None (disconnect path) -> still includes default deny gates
+    her.gates = None
+    dropped_state = her._state()
+    assert dropped_state["gates"] == Her._DEFAULT_DENY_GATES
+
+
+async def test_audio_end_cancel_does_not_leak_stream_turns(her):
+    cancelled = []
+    ended = []
+    fake_voice = NS(end=ended.append, cancel=cancelled.append)
+
+    her._streams[101] = {"turn": 501, "live": fake_voice}
+    her._audio_end(101, False)
+    await settle()
+
+    assert cancelled == [101]
+    assert ended == []
+    assert 101 not in her._stream_turns
+    assert (101, False, {"turn_id": 501}) in her.client.finished
+
+    # Contrast: whole=True records stream_turns until _played pops it
+    her._streams[102] = {"turn": 502, "live": fake_voice}
+    her._audio_end(102, True)
+    assert ended == [102]
+    assert her._stream_turns.get(102) == 502
+    her._played(102)
+    await settle()
+    assert 102 not in her._stream_turns
+    assert (102, True, {"turn_id": 502}) in her.client.finished

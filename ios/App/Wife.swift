@@ -181,6 +181,7 @@ final class Wife: ObservableObject {
     private var front = false
     private var attempts = 0
     private var retry: DispatchWorkItem?
+    private var resendWork: DispatchWorkItem?
     private var fetching: BGAppRefreshTask?
     private var fetchQuiet: DispatchWorkItem?
     private var autoVoiceQueue: [(id: String, relay: UInt64?)] = []
@@ -243,6 +244,8 @@ final class Wife: ObservableObject {
     }
 
     private func resetChatPlayback() {
+        resendWork?.cancel()
+        resendWork = nil
         sentItems.removeAll()
         autoVoiceQueue.removeAll()
         player.stop()
@@ -582,6 +585,8 @@ final class Wife: ObservableObject {
         computerAudio.setSession(nil)
         link.ended()
         updateConnection()
+        resendWork?.cancel()
+        resendWork = nil
         sentItems.removeAll()
         stopBedtime()
         if inCall { stopCall(tell: false) }
@@ -609,6 +614,7 @@ final class Wife: ObservableObject {
             computerAudio.wireless(message)
         case "state":
             let wasAway = away
+            let wasAwake = awake
             awake = message["awake"] as? Bool
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
@@ -616,6 +622,7 @@ final class Wife: ObservableObject {
             if let pan = message["bt_pan_protected"] as? Bool {
                 pcBtPanProtected = pan
             }
+            var gatesOrAwakeChanged = awake != wasAwake
             if let rawGates = message["gates"] as? [String: Any] {
                 var parsed: [String: Bool] = [:]
                 for (key, value) in rawGates {
@@ -623,18 +630,30 @@ final class Wife: ObservableObject {
                 }
                 if parsed != hostGates {
                     hostGates = parsed
-                    if !hostAllows("haptics") { hapticEngine.stop() }
-                    updateSensors()
+                    gatesOrAwakeChanged = true
                 }
-                if hostAllows("health_sleep") && healthSleepEnabled {
-                    healthLifeMonitor.flushPendingSleepIfAuthorized()
-                }
+            } else if awake != true, !hostGates.isEmpty {
+                hostGates = [:]
+                gatesOrAwakeChanged = true
+            }
+            if gatesOrAwakeChanged {
+                if !hostAllows("haptics") { hapticEngine.stop() }
+                updateSensors()
+            }
+            if hostAllows("health_sleep") && healthSleepEnabled {
+                healthLifeMonitor.flushPendingSleepIfAuthorized()
             }
             rememberRole(message)
             if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
                 clearAvatar()
             }
-            if awake == true { resend() } else { sentItems.removeAll() }
+            if awake == true {
+                resend()
+            } else {
+                resendWork?.cancel()
+                resendWork = nil
+                sentItems.removeAll()
+            }
             // 电脑检测到人离开座位（away: false -> true）：若当前仅靠蓝牙/USB 连着而未建无线会话，立即自动拉起无线会话防走出房间断联
             if away && !wasAway {
                 if !front && stayConnected { phoneAudio.stay(true) }
@@ -814,7 +833,7 @@ final class Wife: ObservableObject {
     private var sentItemsAt: [String: Date] = [:]
 
     private func hostAllows(_ gate: String) -> Bool {
-        connected && (hostGates[gate] ?? false)
+        connected && awake == true && (hostGates[gate] ?? false)
     }
 
     private func initSensors() {
@@ -930,7 +949,9 @@ final class Wife: ObservableObject {
     }
 
     private func resend() {
-        guard connected, chat.key != "unassigned" else { return }
+        resendWork?.cancel()
+        resendWork = nil
+        guard connected, awake == true, chat.key != "unassigned" else { return }
         let now = Date()
         var hasUnacked = false
         for item in chat.items where item.his && item.pending {
@@ -946,10 +967,14 @@ final class Wife: ObservableObject {
             hasUnacked = true
         }
         if hasUnacked {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
-                guard let self, self.connected, self.awake == true else { return }
+            let again = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.resendWork = nil
+                guard self.connected, self.awake == true else { return }
                 self.resend()
             }
+            resendWork = again
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: again)
         }
     }
 

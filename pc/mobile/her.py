@@ -279,8 +279,7 @@ class Her:
         state = {"type": "state", "name": self.name, "character": self.character,
                  "awake": bool(self.awake), "away": self.away,
                  "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
-        if self.gates is not None:
-            state["gates"] = dict(self.gates) if self.awake else dict(self._DEFAULT_DENY_GATES)
+        state["gates"] = dict(self.gates) if (self.awake and self.gates is not None) else dict(self._DEFAULT_DENY_GATES)
         if self.bt_pan_protected is not None:
             state["bt_pan_protected"] = self.bt_pan_protected
         return state
@@ -1176,10 +1175,11 @@ class Her:
             return
         turn_id = stream.get("turn")
         if (voice := stream.get("live")) is not None:
-            if turn_id is not None:
+            if whole and turn_id is not None:
                 self._stream_turns[stream_id] = turn_id
             (voice.end if whole else voice.cancel)(stream_id)
             if not whole:
+                self._stream_turns.pop(stream_id, None)
                 self._finished(stream_id, False, turn_id=turn_id)
                 if self.bed is not None:
                     self._bed_idle(self.bed)

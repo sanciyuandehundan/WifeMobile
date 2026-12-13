@@ -112,32 +112,57 @@ final class Chat {
 
     @discardableResult
     func add(_ item: Item, voice: Data? = nil, photo: Data? = nil) -> Bool {
+        let voiceURL = file(item.id, "opus")
+        let photoURL = file(item.id, "jpg")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            if let voice { try voice.write(to: file(item.id, "opus"), options: .atomic) }
-            if let photo { try photo.write(to: file(item.id, "jpg"), options: .atomic) }
+            if let voice { try voice.write(to: voiceURL, options: .atomic) }
+            if let photo { try photo.write(to: photoURL, options: .atomic) }
         } catch {
+            if voice != nil { try? FileManager.default.removeItem(at: voiceURL) }
+            if photo != nil { try? FileManager.default.removeItem(at: photoURL) }
             return false
         }
         var item = item
         if let last = items.last, item.t <= last.t { item.t = last.t + 1 }
-        items.append(item)
-        return save()
+        var candidate = items
+        candidate.append(item)
+        guard save(candidate) else {
+            if voice != nil { try? FileManager.default.removeItem(at: voiceURL) }
+            if photo != nil { try? FileManager.default.removeItem(at: photoURL) }
+            return false
+        }
+        items = candidate
+        return true
     }
 
     @discardableResult
     func update(_ id: String, voice: Data? = nil, _ change: (inout Item) -> Void) -> Bool {
         guard let at = items.firstIndex(where: { $0.id == id }) else { return false }
+        let voiceURL = file(id, "opus")
+        let previousVoice = voice != nil ? (try? Data(contentsOf: voiceURL)) : nil
         if let voice {
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try voice.write(to: file(id, "opus"), options: .atomic)
+                try voice.write(to: voiceURL, options: .atomic)
             } catch {
                 return false
             }
         }
-        change(&items[at])
-        return save()
+        var candidate = items
+        change(&candidate[at])
+        guard save(candidate) else {
+            if voice != nil {
+                if let previousVoice {
+                    try? previousVoice.write(to: voiceURL, options: .atomic)
+                } else {
+                    try? FileManager.default.removeItem(at: voiceURL)
+                }
+            }
+            return false
+        }
+        items = candidate
+        return true
     }
 
     func voice(_ id: String) -> Data? { try? Data(contentsOf: file(id, "opus")) }
@@ -155,9 +180,9 @@ final class Chat {
     }
 
     @discardableResult
-    private func save() -> Bool {
+    private func save(_ snapshot: [Item]? = nil) -> Bool {
         do {
-            let data = try JSONEncoder().encode(History(items: items, fixedVersion: ChatOrderFix.version))
+            let data = try JSONEncoder().encode(History(items: snapshot ?? items, fixedVersion: ChatOrderFix.version))
             try data.write(to: index, options: .atomic)
             return true
         } catch {
