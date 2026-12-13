@@ -186,7 +186,7 @@ async def test_his_voice_message_is_answered_with_her_voice_but_not_if_it_is_not
     await settle()
     heard = next(m for m in link.sent if m["type"] == "heard")
     assert heard == {"type": "heard", "id": "v1", "text": "我到家了", "ok": True}
-    assert ("input", {"text": "我到家了", "input_type": "voice", "present": False, "voice": False, "wait": True}) \
+    assert ("input", {"text": "我到家了", "msg_id": "v1", "input_type": "voice", "present": False, "voice": False, "wait": True}) \
         in her.client.asked
     answers = [m for m in link.sent if m["type"] == "her"]
     assert answers[0]["text"] == "欢迎回来" and answers[-1]["id"] == answers[0]["id"] and answers[-1]["ms"] == 500
@@ -407,7 +407,8 @@ async def test_mobile_sensory_uplinks_forward_camera_touch_and_biometrics(her):
 
     assert ("mobile.camera", {
         "session": phone.dev.hex(),
-        "ts": 1733580000123,
+        "ts": 1733580000.123,
+        "timestamp": 1733580000.123,
         "trigger": "speech",
         "facing": "front",
     }) in her.client.asked

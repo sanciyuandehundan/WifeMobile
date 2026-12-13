@@ -12,6 +12,8 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
     private var output: AVCapturePhotoOutput?
     private var timer: DispatchSourceTimer?
     private var active = false
+    private var desiredActive = false
+    private var authGeneration: UInt64 = 0
     private var inFlight = false
     private var pendingTrigger = "periodic"
     private var lastCaptureAt: TimeInterval = 0
@@ -20,6 +22,9 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
     private var facingName: String { position == .front ? "front" : "back" }
 
     func setActive(_ on: Bool, onDenied: (() -> Void)? = nil) {
+        authGeneration &+= 1
+        let gen = authGeneration
+        desiredActive = on
         guard on else { stop(); return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -27,7 +32,8 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
-                    if granted { self?.start() } else { onDenied?() }
+                    guard let self, self.desiredActive, self.authGeneration == gen else { return }
+                    if granted { self.start() } else { onDenied?() }
                 }
             }
         default:

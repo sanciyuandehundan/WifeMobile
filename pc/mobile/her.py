@@ -127,6 +127,7 @@ class Her:
         self.bt_pan_protected: bool | None = None
         self._asking: Phone | None = None
         self._streams: dict[int, dict] = {}
+        self._stream_turns: dict[int, int] = {}
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}
         self._tasks: list[asyncio.Task] = []
         self._subscription_lock = asyncio.Lock()
@@ -265,12 +266,21 @@ class Her:
             self.phones[device.dev] = Phone(device, Outbox(self.folder / device.dev.hex()))
         return self.phones[device.dev]
 
+    _DEFAULT_DENY_GATES = {
+        "camera": False,
+        "heart_rate": False,
+        "health_sleep": False,
+        "motion_activity": False,
+        "device_state": False,
+        "haptics": False,
+    }
+
     def _state(self) -> dict:
         state = {"type": "state", "name": self.name, "character": self.character,
                  "awake": bool(self.awake), "away": self.away,
                  "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
         if self.gates is not None:
-            state["gates"] = dict(self.gates)
+            state["gates"] = dict(self.gates) if self.awake else dict(self._DEFAULT_DENY_GATES)
         if self.bt_pan_protected is not None:
             state["bt_pan_protected"] = self.bt_pan_protected
         return state
@@ -326,8 +336,10 @@ class Her:
             phone.session.ping_every = float(message.get("ping") or 5)
         elif kind == "got":
             ids = message.get("ids") or []
-            phone.outbox.got(ids)
-            if phone.ble_waiting in ids:
+            revs = message.get("revs") if isinstance(message.get("revs"), dict) else None
+            phone.outbox.got(ids, revs=revs)
+            acked_ids = [e["id"] if isinstance(e, dict) else e for e in ids]
+            if phone.ble_waiting in acked_ids:
                 phone.ble_waiting = None
                 if phone.ble_connected and not phone.usb_connected and not phone.wireless:
                     self._send_waiting(phone)
@@ -365,15 +377,24 @@ class Her:
     async def _talk(self, phone: Phone) -> None:
         while phone.talked:
             item = phone.talked[0]
+            attempts = int(item.get("_attempts", 0))
             try:
                 if self.client is not None and phone.outbox.seen(item["id"]):
                     self._got(phone, item)
                 elif self.client is not None and self._matches_role(item):
                     await self._answer(phone, item)
+                phone.talked.pop(0)
             except Exception as exc:
+                is_transient = isinstance(exc, (OSError, TimeoutError)) or (
+                    isinstance(exc, WifeError) and (exc.status >= 500 or exc.status == 0)
+                )
                 logger.warning("没能把他从手机发来的%s交给她：%s", {"say": "话", "voice": "语音", "photo": "照片"}[item["type"]],
                                exc)
-            phone.talked.pop(0)
+                if is_transient and attempts < 2 and phone.connected:
+                    item["_attempts"] = attempts + 1
+                    await asyncio.sleep(min(4.0, 0.5 * (2 ** attempts)))
+                    continue
+                phone.talked.pop(0)
 
     @staticmethod
     def _got(phone: Phone, item: dict) -> None:
@@ -390,11 +411,16 @@ class Her:
         if kind == "voice":
             heard = await asyncio.to_thread(client.request, "stt", {"speaker": "phone"},
                                             upload=wav(his_recording(item["opus"])), timeout=60)
+            reason = str(heard.get("reason") or "")
+            if reason == "unavailable":
+                raise WifeError("语音识别暂不可用", 503)
             his = bool(heard.get("master", True))
-            phone.send({"type": "heard", "id": item["id"], "text": heard["text"], "ok": his, **self._item_role(item)})
-            if not his or not heard["text"]:
+            heard_text = str(heard.get("text") or "")
+            phone.send({"type": "heard", "id": item["id"], "text": heard_text, "ok": his,
+                        **({"reason": reason} if reason else {}), **self._item_role(item)})
+            if not his or not heard_text:
                 return self._got(phone, item)
-            text = heard["text"]
+            text = heard_text
         seen = []
         if kind == "photo":
             try:
@@ -418,8 +444,9 @@ class Her:
         self._asking = phone
         try:
             result = await asyncio.to_thread(client.request, "input", {
-                "text": text, "input_type": "voice" if kind == "voice" else "text", "present": live, "voice": voiced,
-                "wait": True, **({"seen": seen} if seen else {})}, timeout=TURN_SECONDS)
+                "text": text, "msg_id": item["id"], "input_type": "voice" if kind == "voice" else "text",
+                "present": live, "voice": voiced, "wait": True, **({"seen": seen} if seen else {})},
+                timeout=TURN_SECONDS)
         finally:
             self._asking = None
             if live:
@@ -501,7 +528,7 @@ class Her:
         self.loop.call_later(max(.35, bed.tail_until - self.loop.time() + .02), drained)
 
     def _her(self, phones: list[Phone], text: str, **role) -> dict:
-        item = {"type": "her", "id": item_id(), "t": now_ms(), "text": text, **role}
+        item = {"type": "her", "id": item_id(), "t": now_ms(), "rev": 1, "text": text, **role}
         self._keep(item, phones)
         return item
 
@@ -520,6 +547,7 @@ class Her:
             audio = await asyncio.to_thread(self.client.request, "tts", {"text": item["text"], "emotion": emotion},
                                             timeout=90)
             item["opus"], item["ms"] = her_recording(audio.data)
+            item["rev"] = int(item.get("rev", 1)) + 1
         except (OSError, TimeoutError, WifeError, ValueError) as exc:
             logger.warning("没能生成手机语音消息：%s", exc)
             return
@@ -703,10 +731,12 @@ class Her:
             jpeg = unb64(message["jpeg"])
             if not jpeg:
                 return
-            ts = int(message["ts"]) if message.get("ts") is not None else now_ms()
+            raw_ts = float(message["ts"]) if message.get("ts") is not None else time.time()
+            ts_sec = raw_ts / 1000.0 if raw_ts > 1e12 else raw_ts
             body = {
                 "session": phone.device.dev.hex(),
-                "ts": ts,
+                "ts": ts_sec,
+                "timestamp": ts_sec,
                 "trigger": str(message.get("trigger") or "periodic"),
                 "facing": str(message.get("facing") or "front"),
             }
@@ -769,6 +799,9 @@ class Her:
             if not has_section:
                 return
             await asyncio.to_thread(self.client.request, "mobile.health", body, timeout=5)
+            sleep_sec = body.get("sleep")
+            if isinstance(sleep_sec, dict) and sleep_sec.get("night_key"):
+                phone.send({"type": "health_ack", "night_key": str(sleep_sec["night_key"]), "ok": True})
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug("手机健康作息数据没能送达：%s", exc)
 
@@ -889,15 +922,27 @@ class Her:
                 call.heard.put_nowait(pcm)
 
     async def _microphone(self, call: Call) -> None:
-        while self.call is call:
-            try:
-                async with websockets.connect(ASR_URL, max_size=None, compression=None) as ws:
-                    logger.info("手机成了他的麦克风")
-                    while True:
-                        await ws.send(await call.heard.get())
-            except (OSError, websockets.WebSocketException) as exc:
-                logger.debug("语音识别没连上：%s", exc)
-                await asyncio.sleep(3)
+        stream_id = (int(time.time() * 1000) & 0x7FFF_FFFF) or 1
+        sent_any = False
+        try:
+            while self.call is call:
+                pcm = await call.heard.get()
+                client = self.client
+                if client is None:
+                    await asyncio.sleep(0.5)
+                    continue
+                try:
+                    await asyncio.to_thread(client.send_uplink_audio, stream_id, pcm)
+                    sent_any = True
+                except (OSError, WifeError, TimeoutError) as exc:
+                    logger.debug("通话音频上行失败：%s", exc)
+                    await asyncio.sleep(1)
+        finally:
+            if sent_any and self.client is not None:
+                try:
+                    await asyncio.to_thread(self.client.send_uplink_audio, stream_id, b"")
+                except Exception:
+                    pass
 
     # ── 与电脑宿主 Wife 同步 ──
     async def _connect(self) -> None:
@@ -914,6 +959,7 @@ class Her:
                     self._drop_bed(stop_source=False)
                     logger.info("Wife 没有醒着（%s），过一会儿再试", exc)
                     self.awake = False
+                    self.gates = None
                     self._tell_all(self._state())
             await asyncio.sleep(10)
 
@@ -1096,12 +1142,12 @@ class Her:
             return
         output = self.call or self.bed
         voice = output.voice if output is not None and not relay else None
-        stream = self._streams[sid] = {}
+        stream = self._streams[sid] = {"turn": body.get("turn_id")}
         if voice is not None:
             voice.start(sid, rate, channels)
             stream["live"] = voice
         if self.call is None or relay:
-            stream.update(turn=body.get("turn_id"), rate=rate, channels=channels, pcm=bytearray(), relay=relay,
+            stream.update(rate=rate, channels=channels, pcm=bytearray(), relay=relay,
                           relay_phone=relay_phone)
 
     def _audio_chunk(self, stream_id: int, data: bytes) -> None:
@@ -1128,31 +1174,37 @@ class Her:
         stream = self._streams.pop(stream_id, None)
         if stream is None:
             return
+        turn_id = stream.get("turn")
         if (voice := stream.get("live")) is not None:
+            if turn_id is not None:
+                self._stream_turns[stream_id] = turn_id
             (voice.end if whole else voice.cancel)(stream_id)
             if not whole:
-                self._finished(stream_id, False)
+                self._finished(stream_id, False, turn_id=turn_id)
                 if self.bed is not None:
                     self._bed_idle(self.bed)
-        elif not stream["relay"]:
-            self._finished(stream_id, whole)
+        elif not stream.get("relay"):
+            self._finished(stream_id, whole, turn_id=turn_id)
         if "pcm" not in stream:
             return
-        entry = self._turns.pop(stream["turn"], None)
+        entry = self._turns.pop(turn_id, None)
         if whole and entry is not None and stream["pcm"] and self.call is None:
             item, phones = entry
             item["opus"], item["ms"] = encode_her(np.frombuffer(bytes(stream["pcm"]), dtype=np.int16), stream["rate"],
                                                   stream["channels"])
+            item["rev"] = int(item.get("rev", 1)) + 1
             self._keep(item, phones, relay_phone=stream["relay_phone"], stream_id=stream_id)
 
     def _played(self, stream_id: int) -> None:
-        self._finished(stream_id, True)
+        turn_id = self._stream_turns.pop(stream_id, None)
+        self._finished(stream_id, True, turn_id=turn_id)
         if self.bed is not None:
             self._bed_idle(self.bed)
 
-    def _finished(self, stream_id: int, played: bool) -> None:
+    def _finished(self, stream_id: int, played: bool, *, turn_id=None) -> None:
         if self.client is not None:
-            self.loop.run_in_executor(None, self.client.playback_finished, stream_id, played)
+            opts = {"turn_id": turn_id} if turn_id is not None else {}
+            self.loop.run_in_executor(None, lambda: self.client.playback_finished(stream_id, played, **opts))
 
     async def _relay_request(self, method, body):
         if self.client is None:

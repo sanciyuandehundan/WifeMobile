@@ -33,15 +33,40 @@ class Outbox:
 
     def put(self, item: dict) -> None:
         """Her item, or the same id again with her voice added."""
-        (self.folder / f"{item['id']}.json").write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+        path = self.folder / f"{item['id']}.json"
+        if "rev" not in item and path.exists():
+            try:
+                prev = json.loads(path.read_text(encoding="utf-8"))
+                item["rev"] = int(prev.get("rev", 1)) + 1
+            except Exception:
+                item["rev"] = 2 if item.get("opus") else 1
+        path.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
         waiting = sorted(self.folder.glob("*.json"), key=os.path.getmtime)
         for old in [f for f in waiting if f != self._seen_file][:-KEEP]:
             old.unlink()
 
-    def got(self, ids) -> None:
-        for name in ids:
-            if str(name).replace("-", "").replace("_", "").isalnum():          # an id, not a path
-                (self.folder / f"{name}.json").unlink(missing_ok=True)
+    def got(self, ids, revs: dict | None = None) -> None:
+        revs = revs or {}
+        for entry in ids:
+            if isinstance(entry, dict):
+                name = str(entry.get("id") or "")
+                acked_rev = entry.get("rev")
+            else:
+                name = str(entry)
+                acked_rev = revs.get(name)
+            if not name or not name.replace("-", "").replace("_", "").isalnum():          # an id, not a path
+                continue
+            path = self.folder / f"{name}.json"
+            if not path.exists():
+                continue
+            if acked_rev is not None:
+                try:
+                    stored = json.loads(path.read_text(encoding="utf-8"))
+                    if int(stored.get("rev", 1)) > int(acked_rev):
+                        continue
+                except Exception:
+                    pass
+            path.unlink(missing_ok=True)
 
     def waiting(self) -> list[dict]:
         items = [json.loads(f.read_text(encoding="utf-8")) for f in self.folder.glob("*.json") if f != self._seen_file]

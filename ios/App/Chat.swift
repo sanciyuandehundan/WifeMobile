@@ -110,21 +110,34 @@ final class Chat {
 
     func has(_ id: String) -> Bool { items.contains { $0.id == id } }
 
-    func add(_ item: Item, voice: Data? = nil, photo: Data? = nil) {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let voice { try? voice.write(to: file(item.id, "opus")) }
-        if let photo { try? photo.write(to: file(item.id, "jpg")) }
+    @discardableResult
+    func add(_ item: Item, voice: Data? = nil, photo: Data? = nil) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if let voice { try voice.write(to: file(item.id, "opus"), options: .atomic) }
+            if let photo { try photo.write(to: file(item.id, "jpg"), options: .atomic) }
+        } catch {
+            return false
+        }
         var item = item
         if let last = items.last, item.t <= last.t { item.t = last.t + 1 }
         items.append(item)
-        save()
+        return save()
     }
 
-    func update(_ id: String, voice: Data? = nil, _ change: (inout Item) -> Void) {
-        guard let at = items.firstIndex(where: { $0.id == id }) else { return }
-        if let voice { try? voice.write(to: file(id, "opus")) }
+    @discardableResult
+    func update(_ id: String, voice: Data? = nil, _ change: (inout Item) -> Void) -> Bool {
+        guard let at = items.firstIndex(where: { $0.id == id }) else { return false }
+        if let voice {
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try voice.write(to: file(id, "opus"), options: .atomic)
+            } catch {
+                return false
+            }
+        }
         change(&items[at])
-        save()
+        return save()
     }
 
     func voice(_ id: String) -> Data? { try? Data(contentsOf: file(id, "opus")) }
@@ -141,9 +154,14 @@ final class Chat {
         folder.appendingPathComponent("\(Self.safeName(id)).\(kind)")
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(History(items: items, fixedVersion: ChatOrderFix.version)) {
-            try? data.write(to: index, options: .atomic)
+    @discardableResult
+    private func save() -> Bool {
+        do {
+            let data = try JSONEncoder().encode(History(items: items, fixedVersion: ChatOrderFix.version))
+            try data.write(to: index, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 }

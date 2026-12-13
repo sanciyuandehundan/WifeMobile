@@ -496,6 +496,12 @@ final class Wife: ObservableObject {
             sleepAvailable = false
             typing = ""
             sentItems.removeAll()
+            sentItemsAt.removeAll()
+            if !hostGates.isEmpty {
+                hostGates.removeAll()
+            }
+            hapticEngine.stop()
+            updateSensors()
         }
     }
 
@@ -620,6 +626,9 @@ final class Wife: ObservableObject {
                     if !hostAllows("haptics") { hapticEngine.stop() }
                     updateSensors()
                 }
+                if hostAllows("health_sleep") && healthSleepEnabled {
+                    healthLifeMonitor.flushPendingSleepIfAuthorized()
+                }
             }
             rememberRole(message)
             if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
@@ -662,11 +671,16 @@ final class Wife: ObservableObject {
                 $0.heard = message["ok"] as? Bool ?? true
             }
             if store === chat { items = chat.items }
+        case "health_ack":
+            if let key = message["night_key"] as? String, !key.isEmpty {
+                healthLifeMonitor.acknowledgeSleep(nightKey: key)
+            }
         case "got":
             let store = chatStore(for: message)
             for id in message["ids"] as? [String] ?? [] {
                 store.update(id) { $0.pending = false }
                 sentItems.remove(id)
+                sentItemsAt.removeValue(forKey: id)
             }
             if store === chat {
                 items = chat.items
@@ -727,18 +741,21 @@ final class Wife: ObservableObject {
         let store = chatStore(for: message)
         let new = !store.has(id)
         let newVoice = voice.map { new || store.voice(id) != $0 } ?? false
+        var saved = true
         if new {
             let rawT = (message["t"] as? NSNumber)?.int64Value ?? Crypto.now()
-            store.add(Item(id: id, his: false, t: rawT,
+            saved = store.add(Item(id: id, his: false, t: rawT,
                            kind: voice == nil ? .text : .voice, text: text, ms: ms, link: message["link"] as? String),
                       voice: voice)
         } else if let voice, newVoice {
-            store.update(id, voice: voice) {
+            saved = store.update(id, voice: voice) {
                 $0.kind = .voice
                 $0.ms = ms
             }
         }
-        send(["type": "got", "ids": [id]])
+        guard saved else { return }
+        let rev = (message["rev"] as? NSNumber)?.intValue ?? (voice == nil ? 1 : 2)
+        send(["type": "got", "ids": [id], "revs": [id: rev]])
         guard store === chat else { return }
         typing = ""
         items = chat.items
@@ -794,8 +811,10 @@ final class Wife: ObservableObject {
         touchSensor.reportGesture(gesture, intensity: intensity, durationMs: durationMs)
     }
 
+    private var sentItemsAt: [String: Date] = [:]
+
     private func hostAllows(_ gate: String) -> Bool {
-        hostGates[gate] ?? true
+        connected && (hostGates[gate] ?? false)
     }
 
     private func initSensors() {
@@ -912,9 +931,25 @@ final class Wife: ObservableObject {
 
     private func resend() {
         guard connected, chat.key != "unassigned" else { return }
-        for item in chat.items where item.his && item.pending && !sentItems.contains(item.id) {
+        let now = Date()
+        var hasUnacked = false
+        for item in chat.items where item.his && item.pending {
+            if sentItems.contains(item.id) {
+                if let last = sentItemsAt[item.id], now.timeIntervalSince(last) < 15.0 {
+                    hasUnacked = true
+                    continue
+                }
+            }
             guard send(wire(item)) else { return }
             sentItems.insert(item.id)
+            sentItemsAt[item.id] = now
+            hasUnacked = true
+        }
+        if hasUnacked {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+                guard let self, self.connected, self.awake == true else { return }
+                self.resend()
+            }
         }
     }
 

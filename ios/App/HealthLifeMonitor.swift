@@ -63,14 +63,50 @@ final class HealthLifeMonitor {
         }
     }
 
+    private var pendingSleepNightKey: String?
+    private var pendingSleepPayload: [String: Any]?
+
     func stop() {
         active = false
         inFlight = false
+        pendingSleepNightKey = nil
+        pendingSleepPayload = nil
         timer?.cancel()
         timer = nil
         if let observer = unlockObserver {
             NotificationCenter.default.removeObserver(observer)
             unlockObserver = nil
+        }
+    }
+
+    func acknowledgeSleep(nightKey: String) {
+        guard !nightKey.isEmpty else { return }
+        lastSleepNightKey = nightKey
+        UserDefaults.standard.set(nightKey, forKey: Self.sleepNightDefaultsKey)
+        if pendingSleepNightKey == nightKey {
+            pendingSleepNightKey = nil
+            pendingSleepPayload = nil
+        }
+    }
+
+    func flushPendingSleepIfAuthorized() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active, self.authorized,
+                  let key = self.pendingSleepNightKey,
+                  let payload = self.pendingSleepPayload else { return }
+            if key == self.lastSleepNightKey {
+                self.pendingSleepNightKey = nil
+                self.pendingSleepPayload = nil
+                return
+            }
+            if let sleep = payload["sleep"] as? [String: Any],
+               let wakeTs = sleep["wake_ts"] as? TimeInterval,
+               Date().timeIntervalSince1970 - wakeTs > 18 * 3600 {
+                self.pendingSleepNightKey = nil
+                self.pendingSleepPayload = nil
+                return
+            }
+            self.onHealth?(payload)
         }
     }
 
@@ -185,9 +221,13 @@ final class HealthLifeMonitor {
                 "ts": now.timeIntervalSince1970,
             ]
             if let sleepBlock, let key = sleepBlock["night_key"] as? String {
-                self.lastSleepNightKey = key
-                UserDefaults.standard.set(key, forKey: Self.sleepNightDefaultsKey)
                 payload["sleep"] = sleepBlock
+                self.pendingSleepNightKey = key
+                self.pendingSleepPayload = [
+                    "type": "health",
+                    "ts": now.timeIntervalSince1970,
+                    "sleep": sleepBlock,
+                ]
             }
             if let activityBlock {
                 self.lastActivityDay = Self.dayKey(now)
