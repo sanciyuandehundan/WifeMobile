@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import soxr
 from wife_addon import Client, WifeError
 
 from .chat import Outbox, item_id, now_ms
@@ -25,6 +26,8 @@ logger = logging.getLogger("mobile.her")
 ADDON_ID = "wife-mobile"
 TOPICS = ["reply.delta", "reply.final", "reply.cancel", "reply.audio_done", "presence", "share", "message", "mobile.haptic"]
 TURN_SECONDS = 130
+MISSING_VOICE_SECONDS = 20.0
+TURN_VOICE_TAIL_SECONDS = 1.5
 BLE_RETURN_AWAY_SECONDS = 900.0
 BLE_RETURN_COOLDOWN_SECONDS = 300.0
 # 写入她输入中【附属应用】的位置上下文
@@ -99,6 +102,21 @@ class Bed:
     tail_until: float = 0.
 
 
+@dataclass
+class _TurnVoice:
+    item: dict | None
+    phones: list[Phone]
+    pcm: bytearray = field(default_factory=bytearray)
+    rate: int = 0
+    channels: int = 0
+    relay_phone: bytes | None = None
+    last_stream_id: int | None = None
+    missing_handle: asyncio.TimerHandle | None = None
+    flush_handle: asyncio.TimerHandle | None = None
+    received_audio: bool = False
+    audio_done: bool = False
+
+
 class Her:
     def __init__(self, folder: Path, devices=(), *, store=None, here=None, changed=lambda: None, set_pan=None) -> None:
         """启动时为每部已配对手机初始化发件箱，离线期间她说的话会留在发件箱等手机连上。"""
@@ -123,7 +141,7 @@ class Her:
         self._asking: Phone | None = None
         self._streams: dict[int, dict] = {}
         self._stream_turns: dict[int, int] = {}
-        self._turns: dict[int, tuple[dict, list[Phone]]] = {}
+        self._turns: dict[int, _TurnVoice] = {}
         self._connection: asyncio.Task | None = None
         self._poll: asyncio.Task | None = None
         self._voice_tasks: set[asyncio.Task] = set()
@@ -158,6 +176,8 @@ class Her:
             self._avatar_task.cancel()
         for task in list(self._voice_tasks):
             task.cancel()
+        for turn in list(self._turns):
+            self._cancel_turn_voice(turn)
         if self.client is not None:
             self.client.close()
 
@@ -1044,24 +1064,107 @@ class Her:
         if final and phones and live["text"]:
             item = self._her(phones, live["text"])
             wants_voice = [p for p in phones if self.away or p.voice_replies]
-            if self.call is not None or not wants_voice:
-                return
             turn, emotion = body.get("turn_id"), body.get("emotion")
-            if self._recording(turn) or body.get("voiced", self.away):
-                self._turns[turn] = (item, wants_voice)
-                self.loop.call_later(10, self._missing_voice, turn, emotion)
+            if self.call is not None or not wants_voice:
+                self._cancel_turn_voice(turn)
+                return
+            if (entry := self._turns.get(turn)) is not None and entry.item is None:
+                entry.item, entry.phones = item, wants_voice
+                if entry.audio_done and not self._recording(turn):
+                    self._finish_turn_voice(turn)
+                elif entry.received_audio and not self._recording(turn):
+                    self._schedule_turn_flush(turn, entry, TURN_VOICE_TAIL_SECONDS)
+            elif self._recording(turn) or body.get("voiced", self.away):
+                self._cancel_turn_voice(turn)
+                entry = _TurnVoice(item=item, phones=wants_voice)
+                entry.missing_handle = self.loop.call_later(
+                    MISSING_VOICE_SECONDS, self._missing_voice, turn, emotion
+                )
+                self._turns[turn] = entry
             else:
                 self._spawn_voice(item, wants_voice, emotion)
 
     def _recording(self, turn):
         return any("pcm" in stream and stream["turn"] == turn for stream in self._streams.values())
 
+    def _cancel_turn_voice(self, turn) -> None:
+        entry = self._turns.pop(turn, None)
+        if entry is None:
+            return
+        if entry.missing_handle is not None:
+            entry.missing_handle.cancel()
+            entry.missing_handle = None
+        if entry.flush_handle is not None:
+            entry.flush_handle.cancel()
+            entry.flush_handle = None
+
+    def _schedule_turn_flush(self, turn, entry: _TurnVoice, delay: float) -> None:
+        if entry.flush_handle is not None:
+            entry.flush_handle.cancel()
+        entry.flush_handle = self.loop.call_later(delay, self._finish_turn_voice, turn, True)
+
+    @staticmethod
+    def _append_turn_pcm(entry: _TurnVoice, pcm: bytearray | bytes, rate: int, channels: int) -> None:
+        if not entry.pcm:
+            entry.rate, entry.channels = rate, channels
+            entry.pcm += pcm
+            return
+        if rate == entry.rate and channels == entry.channels:
+            entry.pcm += pcm
+            return
+        samples = np.frombuffer(bytes(pcm), dtype=np.int16)
+        if channels > 1:
+            samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1).astype(np.int16)
+        if rate != entry.rate:
+            samples = soxr.resample(samples, rate, entry.rate).astype(np.int16)
+        if entry.channels > 1:
+            samples = np.repeat(samples, entry.channels)
+        entry.pcm += samples.tobytes()
+
+    def _finish_turn_voice(self, turn, from_timer: bool = False) -> None:
+        entry = self._turns.get(turn)
+        if entry is None:
+            return
+        if from_timer:
+            entry.flush_handle = None
+            if self._recording(turn):
+                return
+        if entry.item is None:
+            if from_timer:
+                self._cancel_turn_voice(turn)
+            else:
+                entry.audio_done = True
+                self._schedule_turn_flush(turn, entry, TURN_VOICE_TAIL_SECONDS)
+            return
+        if not from_timer and self._recording(turn):
+            entry.audio_done = True
+            return
+        if not entry.pcm:
+            if from_timer:
+                self._cancel_turn_voice(turn)
+            return
+        self._cancel_turn_voice(turn)
+        if self.call is not None:
+            return
+        item = entry.item
+        item["opus"], item["ms"] = encode_her(
+            np.frombuffer(bytes(entry.pcm), dtype=np.int16), entry.rate, entry.channels
+        )
+        item["rev"] = int(item.get("rev", 1)) + 1
+        self._keep(item, entry.phones, relay_phone=entry.relay_phone, stream_id=entry.last_stream_id)
+
     def _missing_voice(self, turn, emotion):
-        if not self._recording(turn) and (entry := self._turns.pop(turn, None)) is not None:
-            self._spawn_voice(*entry, emotion=emotion)
+        entry = self._turns.get(turn)
+        if entry is None or entry.item is None:
+            return
+        entry.missing_handle = None
+        if entry.received_audio or self._recording(turn):
+            return
+        self._cancel_turn_voice(turn)
+        self._spawn_voice(entry.item, entry.phones, emotion)
 
     def _cancel_reply(self, turn):
-        self._turns.pop(turn, None)
+        self._cancel_turn_voice(turn)
         self._tell_all({"type": "cancel", "turn": turn})
 
     def _written(self, body: dict) -> None:
@@ -1128,6 +1231,10 @@ class Her:
         if self.call is None or relay:
             stream.update(rate=rate, channels=channels, pcm=bytearray(), relay=relay,
                           relay_phone=relay_phone)
+            if (turn := stream["turn"]) is not None and (entry := self._turns.get(turn)) is not None:
+                if entry.flush_handle is not None:
+                    entry.flush_handle.cancel()
+                    entry.flush_handle = None
 
     def _audio_chunk(self, stream_id: int, data: bytes) -> None:
         if self.relay is not None and stream_id in self.relay.streams:
@@ -1160,31 +1267,47 @@ class Her:
             (voice.end if whole else voice.cancel)(stream_id)
             if not whole:
                 self._stream_turns.pop(stream_id, None)
-                self._speech_done(turn_id)
+                self._call_speech_done(turn_id)
                 self._finished(stream_id, False, turn_id=turn_id)
                 if self.bed is not None:
                     self._bed_idle(self.bed)
         elif not stream.get("relay"):
             self._finished(stream_id, whole, turn_id=turn_id)
-        if "pcm" not in stream:
+        if "pcm" not in stream or not whole or not stream["pcm"] or self.call is not None:
             return
-        entry = self._turns.pop(turn_id, None)
-        if whole and entry is not None and stream["pcm"] and self.call is None:
-            item, phones = entry
-            item["opus"], item["ms"] = encode_her(np.frombuffer(bytes(stream["pcm"]), dtype=np.int16), stream["rate"],
-                                                  stream["channels"])
-            item["rev"] = int(item.get("rev", 1)) + 1
-            self._keep(item, phones, relay_phone=stream["relay_phone"], stream_id=stream_id)
+        entry = self._turns.get(turn_id)
+        if entry is None:
+            if turn_id is None:
+                return
+            entry = self._turns[turn_id] = _TurnVoice(item=None, phones=[])
+        self._append_turn_pcm(entry, stream["pcm"], stream["rate"], stream["channels"])
+        entry.received_audio = True
+        entry.last_stream_id = stream_id
+        if stream["relay_phone"] is not None:
+            entry.relay_phone = stream["relay_phone"]
+        if entry.missing_handle is not None:
+            entry.missing_handle.cancel()
+            entry.missing_handle = None
+        if entry.audio_done and entry.item is not None and not self._recording(turn_id):
+            self._finish_turn_voice(turn_id)
+        elif not self._recording(turn_id):
+            delay = TURN_VOICE_TAIL_SECONDS if entry.item is not None else MISSING_VOICE_SECONDS
+            self._schedule_turn_flush(turn_id, entry, delay)
 
-    def _speech_done(self, turn) -> None:
+    def _call_speech_done(self, turn) -> None:
         call = self.call
         if call is not None and turn is not None and turn != call.ended_turn and not call.voice.pending:
             call.ended_turn = turn
             call.phone.send({"type": "speech", "turn": turn, "on": False})
 
+    def _speech_done(self, turn) -> None:
+        self._call_speech_done(turn)
+        if turn is not None:
+            self._finish_turn_voice(turn)
+
     def _played(self, stream_id: int) -> None:
         turn_id = self._stream_turns.pop(stream_id, None)
-        self._speech_done(turn_id)
+        self._call_speech_done(turn_id)
         self._finished(stream_id, True, turn_id=turn_id)
         if self.bed is not None:
             self._bed_idle(self.bed)

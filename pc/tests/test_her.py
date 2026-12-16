@@ -374,6 +374,7 @@ async def test_while_he_is_away_what_she_says_goes_to_every_phone_with_her_voice
     her._audio_start({"stream_id": 3, "turn_id": 8, "sample_rate": 32000, "channels": 1})
     her._audio_chunk(3, (np.ones(16000, dtype=np.int16) * 100).tobytes())
     her._audio_end(3, True)
+    her._speech_done(8)
     mine = [m for m in link.sent if m["type"] == "her"]
     assert [m["text"] for m in mine] == ["你去哪了呀", "你去哪了呀"] and mine[1]["ms"] == 500
     later = her.phones[there.dev].outbox.waiting()
@@ -432,6 +433,7 @@ async def test_spontaneous_voice_reuses_relay_audio_and_marks_only_the_listening
     her._audio_chunk(12, np.full(16000, 100, dtype=np.int16).tobytes())
     her._audio_end(12, True)
     her._missing_voice(10, None)
+    her._speech_done(10)
     await asyncio.sleep(0)
     assert not her.client.asked
     first, second = [link.sent[-1] for link in links]
@@ -1006,4 +1008,70 @@ async def test_voice_synthesis_runs_in_background_without_blocking_next_message(
     assert not her._voice_tasks
     voiced = [m for m in link.sent if m["type"] == "her" and "opus" in m]
     assert len(voiced) == 1 and voiced[0]["ms"] == 500
+
+
+async def test_multi_segment_turn_audio_merges_until_speech_done_and_cancels_missing_voice(her):
+    phone, link = Device(b"multi001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+    link.on_message({"type": "hello", "app": "open", "voice_replies": True})
+
+    her._reply({"turn_id": 42, "text": "第一句，第二句，第三句", "source": "auto", "voiced": True}, True)
+    entry = her._turns[42]
+    missing_handle = entry.missing_handle
+    assert missing_handle is not None and not missing_handle.cancelled()
+
+    for sid, samples in ((101, 12800), (102, 19200), (103, 16000)):  # 0.4s + 0.6s + 0.5s @ 32kHz = 1.5s
+        her._audio_start({"stream_id": sid, "turn_id": 42, "sample_rate": 32000, "channels": 1})
+        her._audio_chunk(sid, np.full(samples, 200, dtype=np.int16).tobytes())
+        her._audio_end(sid, True)
+        if sid == 101:
+            assert missing_handle.cancelled()
+            her._missing_voice(42, "happy")
+            await asyncio.sleep(0)
+            assert not her.client.asked
+        assert [m for m in link.sent if m["type"] == "her" and "opus" in m] == []
+
+    her._speech_done(42)
+    await asyncio.sleep(0)
+    voiced = [m for m in link.sent if m["type"] == "her" and "opus" in m]
+    assert len(voiced) == 1
+    assert voiced[0]["rev"] == 2 and voiced[0]["ms"] == 1500
+    assert 42 not in her._turns
+    assert not any(method == "tts" for method, _ in her.client.asked)
+
+
+async def test_turn_voice_tail_timer_flushes_without_speech_done_and_keeps_early_segment(her, monkeypatch):
+    monkeypatch.setattr("mobile.her.TURN_VOICE_TAIL_SECONDS", 0.05)
+    phone, link = Device(b"tail0001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+    link.on_message({"type": "hello", "app": "open", "voice_replies": True})
+
+    # 1. 不发 reply.audio_done 时，尾定时器自动合并多段后封包，且第二段开始会重置尾定时器不提前截断
+    her._reply({"turn_id": 51, "text": "自动封包", "source": "auto", "voiced": True}, True)
+    her._audio_start({"stream_id": 201, "turn_id": 51, "sample_rate": 32000, "channels": 1})
+    her._audio_chunk(201, np.full(9600, 150, dtype=np.int16).tobytes())   # 0.3s
+    her._audio_end(201, True)
+    her._audio_start({"stream_id": 202, "turn_id": 51, "sample_rate": 32000, "channels": 1})
+    await asyncio.sleep(0.08)                                              # 超过 0.05s，但 202 仍在录制中
+    assert [m for m in link.sent if m["type"] == "her" and "opus" in m] == []
+    her._audio_chunk(202, np.full(16000, 150, dtype=np.int16).tobytes())  # 0.5s
+    her._audio_end(202, True)
+    await asyncio.sleep(0.1)
+    voiced = [m for m in link.sent if m["type"] == "her" and "opus" in m]
+    assert len(voiced) == 1 and voiced[0]["ms"] == 800
+    assert 51 not in her._turns
+
+    # 2. 首段音频早于 reply.final 到达，后续段与 reply.audio_done 在 reply.final 之后到达，仍完整合拢
+    her._audio_start({"stream_id": 301, "turn_id": 52, "sample_rate": 32000, "channels": 1})
+    her._audio_chunk(301, np.full(16000, 120, dtype=np.int16).tobytes())  # 0.5s
+    her._audio_end(301, True)
+    her._reply({"turn_id": 52, "text": "早到分句不丢", "source": "auto", "voiced": True}, True)
+    her._audio_start({"stream_id": 302, "turn_id": 52, "sample_rate": 32000, "channels": 1})
+    her._audio_chunk(302, np.full(16000, 120, dtype=np.int16).tobytes())  # 0.5s
+    her._audio_end(302, True)
+    her._speech_done(52)
+    voiced = [m for m in link.sent if m["type"] == "her" and "opus" in m]
+    assert len(voiced) == 2 and voiced[-1]["text"] == "早到分句不丢" and voiced[-1]["ms"] == 1000
+    assert 52 not in her._turns
+    assert not any(method == "tts" for method, _ in her.client.asked)
 

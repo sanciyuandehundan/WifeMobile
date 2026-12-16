@@ -169,7 +169,9 @@ final class Player: ObservableObject {
             }
         }
         do {
-            if ownsSession { try audio.engine.start() }
+            if ownsSession { audio.engine.prepare() }
+            if ownsSession || !audio.engine.isRunning { try audio.engine.start() }
+            guard audio.engine.isRunning else { stop(); return }
             player.play()
         } catch { stop() }
     }
