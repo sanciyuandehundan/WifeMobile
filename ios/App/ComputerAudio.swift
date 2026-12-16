@@ -76,7 +76,7 @@ final class ComputerAudio: ObservableObject {
             [weak self] note in
             guard let self, self.enabled else { return }
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            self.interrupted = type == AVAudioSessionInterruptionType.began.rawValue
+            self.interrupted = type == AVAudioSession.InterruptionType.began.rawValue
             if self.interrupted { self.pause("系统打断，已暂停") }
             else { self.prepare() }
         }
