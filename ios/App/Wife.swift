@@ -20,6 +20,7 @@ final class Wife: ObservableObject {
     @Published var her = "她"
     @Published private(set) var avatar: UIImage?
     @Published private(set) var connectionVia: String?
+    @Published private(set) var rttMs: Int?
     var connected: Bool { connectionVia != nil }
     var connectionStatus: String {
         if connected { return "已连上电脑" }
@@ -570,6 +571,12 @@ final class Wife: ObservableObject {
                 session.onRelay = { [weak session] bytes in
                     if let session { relay.enqueue(bytes, session: session) }
                 }
+                session.onRtt = { [weak self, weak session] ms in
+                    DispatchQueue.main.async {
+                        guard let self, self.session === session else { return }
+                        self.rttMs = ms
+                    }
+                }
                 session.onClosed = { [weak self] in DispatchQueue.main.async { self?.closed(session) } }
             }
             DispatchQueue.main.async {
@@ -590,6 +597,7 @@ final class Wife: ObservableObject {
         retry = nil
         ticker?.cancel()
         self.session = session
+        self.rttMs = nil
         computerAudio.setSession(session)
         updateConnection()
         sentItems.removeAll()
@@ -609,6 +617,7 @@ final class Wife: ObservableObject {
         ticker?.cancel()
         ticker = nil
         self.session = nil
+        self.rttMs = nil
         computerAudio.setSession(nil)
         link.ended()
         updateConnection()

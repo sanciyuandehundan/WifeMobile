@@ -920,3 +920,90 @@ async def test_audio_end_cancel_does_not_leak_stream_turns(her):
     await settle()
     assert 102 not in her._stream_turns
     assert (102, True, {"turn_id": 502}) in her.client.finished
+
+
+def test_session_pong_updates_rtt_and_ignores_invalid_timestamps(monkeypatch):
+    from mobile.session import PONG, Session
+
+    fixed_ms = 1_700_000_000_000
+    monkeypatch.setattr("mobile.session.time.time", lambda: fixed_ms / 1000.0)
+    k1, k2 = b"\x11" * 32, b"\x22" * 32
+    seen = []
+    client = Session(lambda data, addr: server.received(data, ("127.0.0.1", 1)), b"sid1", k1, k2, ("127.0.0.1", 2))
+    server = Session(lambda data, addr: client.received(data, ("127.0.0.1", 2)), b"sid1", k2, k1, ("127.0.0.1", 1))
+    client.on_rtt = seen.append
+
+    # 真实 PING -> PONG 往返
+    client.ping()
+    assert client.rtt_ms == 0 and seen == [0]
+
+    # 合法 42ms PONG 更新 rtt_ms 并回调 on_rtt
+    server._packet(PONG, (fixed_ms - 42).to_bytes(8, "big"))
+    assert client.rtt_ms == 42 and seen == [0, 42]
+
+    # 未来时间戳、超过 60s 的旧时间戳及短包均被忽略
+    server._packet(PONG, (fixed_ms + 500).to_bytes(8, "big"))
+    server._packet(PONG, (fixed_ms - 60001).to_bytes(8, "big"))
+    server._packet(PONG, b"\x01\x02")
+    assert client.rtt_ms == 42 and seen == [0, 42]
+
+
+async def test_regular_message_skips_mobile_sleep_rpc(her):
+    phone, link = Device(b"nosleep1", "iPhone", b"k" * 32, 0), session()
+    her.sleep_supported = True
+    her.connected(link, phone)
+    link.on_message({"type": "hello", "app": "open", "sleep": True})
+    link.on_message({"type": "say", "id": "r1", "t": 1, "text": "今天吃什么"})
+    await settle()
+    assert not any(method == "mobile.sleep" for method, _ in her.client.asked)
+    assert any(method == "input" and body["text"] == "今天吃什么" for method, body in her.client.asked)
+
+    link.on_message({"type": "say", "id": "r2", "t": 2, "text": "哄我睡"})
+    await settle()
+    try:
+        assert ("mobile.sleep", {"session": phone.dev.hex(), "text": "哄我睡"}) in her.client.asked
+    finally:
+        her._drop_bed(stop_source=False)
+
+
+async def test_voice_synthesis_runs_in_background_without_blocking_next_message(her):
+    import threading
+
+    phone, link = Device(b"fasttts1", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+    tts_started = asyncio.Event()
+    tts_release = threading.Event()
+    second_got = asyncio.Event()
+    original_request = her.client.request
+
+    def slow_tts(method, body=None, **kwargs):
+        if method == "tts":
+            her.loop.call_soon_threadsafe(tts_started.set)
+            tts_release.wait(5)
+        return original_request(method, body, **kwargs)
+
+    def capture(msg):
+        link.sent.append(msg)
+        if msg.get("type") == "got" and "q2" in (msg.get("ids") or []):
+            second_got.set()
+
+    her.client.request = slow_tts
+    link.message = capture
+
+    link.on_message({"type": "say", "id": "q1", "t": 1, "text": "第一句", "voice": True})
+    link.on_message({"type": "say", "id": "q2", "t": 2, "text": "第二句"})
+    try:
+        await asyncio.wait_for(tts_started.wait(), 3)
+        await asyncio.wait_for(second_got.wait(), 3)
+        # 第二条消息在第一条 TTS 尚未完成时已经拿到回复并确认
+        assert [b["text"] for m, b in her.client.asked if m == "input"] == ["第一句", "第二句"]
+        assert not tts_release.is_set()
+        assert len(her._voice_tasks) == 1
+    finally:
+        tts_release.set()
+
+    await asyncio.gather(*list(her._voice_tasks))
+    assert not her._voice_tasks
+    voiced = [m for m in link.sent if m["type"] == "her" and "opus" in m]
+    assert len(voiced) == 1 and voiced[0]["ms"] == 500
+

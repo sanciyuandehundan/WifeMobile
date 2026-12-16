@@ -36,6 +36,7 @@ struct SettingsView: View {
             Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
             Row(label: "现在", value: wife.connectionStatus)
             if let via = wife.connectionVia { Row(label: "连接方式", value: via) }
+            if wife.connected, let ms = wife.rttMs { Row(label: "连接延迟", value: "\(ms) ms") }
             Toggle("后台保持连接", isOn: $wife.stayConnected)
             Text("锁屏后也能及时收到消息，会多用一点电。关掉后，哄睡仍会继续。")
                 .font(.caption).foregroundStyle(P.muted)

@@ -11,6 +11,7 @@ public final class Session {
     public var onMessage: ([String: Any]) -> Void = { _ in }
     public var onAudio: (Int, Data) -> Void = { _, _ in }
     public var onRelay: (Data) -> Void = { _ in }
+    public var onRtt: (Int) -> Void = { _ in }
     public var onClosed: () -> Void = {}
     /// 心跳间隔秒数（前台 5 秒，后台常驻 45 秒）。
     public var pingEvery: TimeInterval
@@ -32,6 +33,7 @@ public final class Session {
     private var lastPing = Date.distantPast
     public private(set) var sent = 0
     public private(set) var got = 0
+    public private(set) var rttMs: Int?
     public private(set) var heard = Date()
     public private(set) var closed = false
 
@@ -147,6 +149,19 @@ public final class Session {
         switch kind {
         case Session.ping:
             packet(Session.pong, body)
+        case Session.pong where body.count >= 8:
+            let sent = body.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            let now = UInt64(max(0, Crypto.now()))
+            if now >= sent {
+                let diff = now - sent
+                if diff <= 60_000 {
+                    let rtt = Int(diff)
+                    lock.lock()
+                    rttMs = rtt
+                    lock.unlock()
+                    onRtt(rtt)
+                }
+            }
         case Session.audio where body.count >= 2:
             onAudio(Int(body[0]) << 8 | Int(body[1]), Data(body.dropFirst(2)))
         case 7 where body.count <= 1169:

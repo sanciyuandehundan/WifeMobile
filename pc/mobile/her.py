@@ -126,6 +126,7 @@ class Her:
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}
         self._connection: asyncio.Task | None = None
         self._poll: asyncio.Task | None = None
+        self._voice_tasks: set[asyncio.Task] = set()
         self._waiting_state: dict[bytes, Phone] = {}
         self._subscription_lock = asyncio.Lock()
         self.relay = None if store is None else Relay(
@@ -155,6 +156,8 @@ class Her:
             self._poll.cancel()
         if self._avatar_task is not None:
             self._avatar_task.cancel()
+        for task in list(self._voice_tasks):
+            task.cancel()
         if self.client is not None:
             self.client.close()
 
@@ -459,7 +462,10 @@ class Her:
             text = "[照片]" + str(item.get("text") or "")
         elif kind != "voice":
             text = str(item.get("text") or "").strip()[:2000]
-        sleep = await self._sleep(phone, text=text) if kind != "photo" and phone.sleep and self.sleep_supported else {}
+        wants_sleep = (self.bed is not None and self.bed.phone is phone) or any(
+            k in text for k in ("哄", "睡", "晚安", "失眠", "困"))
+        sleep = (await self._sleep(phone, text=text)
+                 if kind != "photo" and phone.sleep and self.sleep_supported and wants_sleep else {})
         bed = self.bed if self.bed is not None and self.bed.phone is phone else None
         live = bool(bed is not None and (sleep.get("active") or sleep.get("was_active")))
         voiced = live and bool(sleep.get("active") or kind == "voice" or item.get("voice"))
@@ -467,6 +473,7 @@ class Her:
             bed.answers += 1
             await self._resubscribe()
         self._asking = phone
+        t0 = time.monotonic()
         try:
             result = await asyncio.to_thread(client.request, "input", {
                 "text": text, "msg_id": item["id"], "input_type": "voice" if kind == "voice" else "text",
@@ -477,13 +484,16 @@ class Her:
             if live:
                 bed.answers -= 1
                 self._bed_idle(bed)
+        rtt_ms = getattr(phone.session, "rtt_ms", None)
+        logger.info("手机消息回复耗时 %.0f ms（连接 RTT=%s ms）", (time.monotonic() - t0) * 1000,
+                    rtt_ms if rtt_ms is not None else "-")
         self._got(phone, item)
         reply = str(result.get("reply") or "").strip()
         if not result.get("accepted") or not reply:
             return
         mine = self._her([phone], reply, **role)
         if not live and (kind == "voice" or item.get("voice")):
-            await self._voice(mine, [phone], result.get("emotion"))
+            self._spawn_voice(mine, [phone], result.get("emotion"))
 
     async def _sleep(self, phone, **request):
         client = self.client
@@ -564,6 +574,11 @@ class Her:
             message = {**item, "relay_stream": stream_id} if phone.device.dev == relay_phone else item.copy()
             phone.outbox.put(message)
             phone.send(message)
+
+    def _spawn_voice(self, item, phones, emotion) -> None:
+        task = asyncio.create_task(self._voice(item, phones, emotion))
+        self._voice_tasks.add(task)
+        task.add_done_callback(self._voice_tasks.discard)
 
     async def _voice(self, item, phones, emotion):
         if self.client is None or self.call is not None:
@@ -1036,14 +1051,14 @@ class Her:
                 self._turns[turn] = (item, wants_voice)
                 self.loop.call_later(10, self._missing_voice, turn, emotion)
             else:
-                asyncio.create_task(self._voice(item, wants_voice, emotion))
+                self._spawn_voice(item, wants_voice, emotion)
 
     def _recording(self, turn):
         return any("pcm" in stream and stream["turn"] == turn for stream in self._streams.values())
 
     def _missing_voice(self, turn, emotion):
         if not self._recording(turn) and (entry := self._turns.pop(turn, None)) is not None:
-            asyncio.create_task(self._voice(*entry, emotion=emotion))
+            self._spawn_voice(*entry, emotion=emotion)
 
     def _cancel_reply(self, turn):
         self._turns.pop(turn, None)

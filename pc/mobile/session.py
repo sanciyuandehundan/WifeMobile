@@ -33,6 +33,8 @@ class Session:
         self._out, self._in = ChaCha20Poly1305(send_key), ChaCha20Poly1305(recv_key)
         self.on_message, self.on_audio, self.on_closed = on_message, on_audio, on_closed
         self.on_relay = lambda data: None
+        self.rtt_ms: int | None = None
+        self.on_rtt = lambda ms: None
         self.ping_every = ping              # 手机端心跳间隔（前台 5 秒，后台常驻 45 秒）
         self._n = 0
         self._top, self._recent = 0, set()
@@ -125,6 +127,12 @@ class Session:
         self.got["声音" if kind == AUDIO else "消息"] += kind in (AUDIO, MESSAGE)
         if kind == PING:
             self._packet(PONG, body)
+        elif kind == PONG and len(body) >= 8:
+            sent_ms = int.from_bytes(body[:8], "big")
+            rtt = int(time.time() * 1000) - sent_ms
+            if 0 <= rtt <= 60000:
+                self.rtt_ms = rtt
+                self.on_rtt(rtt)
         elif kind == AUDIO and len(body) >= 2:
             self.on_audio(int.from_bytes(body[:2], "big"), body[2:])
         elif kind == RELAY and len(body) <= 1169:
