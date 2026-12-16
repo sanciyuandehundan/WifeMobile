@@ -91,26 +91,150 @@ async def test_health_tracks_role_changes_and_optional_avatar_endpoint(her):
         raise WifeError("not found", status=404)
 
     her.client.request = no_avatar
-    await her._sync_health({"name": "旧角色"}, her._state())
+    her._sync_health({"name": "旧角色"}, her._state())
     assert calls == []
-    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
-    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    await her._avatar_task
+    her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
     assert calls == ["avatar"]
     assert link.sent[-1]["name"] == "新角色" and link.sent[-1]["awake"]
     assert link.sent[-1]["character"] == ""
     assert "avatar" not in kinds(link.sent)
 
 
+async def test_reconnect_pull_and_message_refresh_the_role_before_input(her):
+    health = {"awake": False, "character": "a", "name": "甲"}
+    her.client.health = health.copy
+    her.client.close = lambda: None
+    her._voiceprint = lambda action: 0
+    her.start()
+    try:
+        link = session()
+        dev = Device(b"refresh1", "phone", bytes(32), 0)
+        her.connected(link, dev)
+        link.on_message({"type": "hello"})
+        await her._poll
+        assert link.sent[-1]["awake"] is False
+        health.update(awake=True, character="b", name="乙")
+        link.on_message({"type": "state"})
+        await her._poll
+        assert link.sent[-1]["awake"] and link.sent[-1]["name"] == "乙"
+        health.update(character="c", name="丙")
+        link.on_message({"type": "say", "id": "a", "character": "b", "text": "旧消息"})
+        link.on_message({"type": "say", "id": "b", "character": "c", "text": "新消息"})
+        await settle()
+        assert [b["text"] for m, b in her.client.asked if m == "input"] == ["新消息"]
+        assert link.sent[-1]["character"] == "c"
+        health.update(name="丁")
+        again = session()
+        her.connected(again, dev)
+        await her._poll
+        assert again.sent[0]["name"] == "丁"
+    finally:
+        her.stop()
+
+
+async def test_avatar_cache_switch_and_real_jpeg_fallback(her):
+    from PySide6.QtGui import QImage
+    from mobile.window import avatar_jpeg
+    from mobile.crypto import unb64
+    import base64
+
+    image = QImage(320, 200, QImage.Format.Format_RGB32)
+    image.fill(0xff337799)
+    jpeg = avatar_jpeg(image)
+    assert jpeg.startswith(b"\xff\xd8")
+    health = {"character": "a", "name": "甲", "awake": True}
+    her.store = NS(settings={})
+    her.store.set = her.store.settings.update
+    her.client.health = health.copy
+    link = session()
+    her.connected(link, Device(b"avatar01", "phone", bytes(32), 0))
+    link.on_message({"type": "hello"})
+    her.set_avatar("a", jpeg)
+    await her._poll
+    local = link.sent[-1]
+    assert local["type"] == "avatar" and local["id"] == link.sent[-2]["avatar_id"]
+    assert QImage.fromData(unb64(local["jpeg"])).size().toTuple() == (160, 160)
+    health.update(avatar_id="host")
+    her.client.request = lambda *a, **kw: {"avatar_id": "host", "jpeg": base64.b64encode(jpeg).decode()}
+    await her._refresh()
+    await her._avatar_task
+    assert link.sent[-1] == {**local, "id": "host"}
+    link.on_message({"type": "hello", "avatar_id": "host"})
+    assert link.sent[-1]["type"] == "state"
+    link.on_message({"type": "state", "avatar_id": ""})
+    assert link.sent[-1]["id"] == "host"
+    health.update(avatar_id="", character="b", name="乙")
+    await her._refresh()
+    assert link.sent[-1]["avatar_id"] == "" and her.avatar is None
+    health.update(character="a", name="甲")
+    await her._refresh()
+    assert link.sent[-1] == local
+    her.set_avatar("a", None)
+    await her._poll
+    assert link.sent[-1]["avatar_id"] == ""
+
+
+async def test_slow_avatar_cannot_block_chat_or_replace_a_new_role(her):
+    import threading
+
+    health = {"name": "甲", "character": "a", "avatar_id": "old"}
+    started, release = asyncio.Event(), threading.Event()
+    request = her.client.request
+
+    def host(method, *args, **kwargs):
+        if method != "avatar":
+            return request(method, *args, **kwargs)
+        if health["avatar_id"] == "old":
+            her.loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+            return {"avatar_id": "old", "jpeg": "+/8="}
+        return {"avatar_id": "new", "jpeg": "AA=="}
+
+    her.client.request, her.client.health, her.client.close = host, health.copy, lambda: None
+    her.start()
+    try:
+        link = session()
+        her.connected(link, Device(b"slowjpeg", "phone", bytes(32), 0))
+        link.on_message({"type": "hello"})
+        await asyncio.wait_for(started.wait(), 1)
+        link.on_message({"type": "say", "character": "a", "id": "1", "text": "你好"})
+        await settle()
+        assert "got" in kinds(link.sent)
+        health.update(name="乙", character="b", avatar_id="new")
+        link.on_message({"type": "state"})
+        await her._poll
+        release.set()
+        await her._avatar_task
+        assert [m["id"] for m in link.sent if m["type"] == "avatar"] == ["new"]
+        assert link.sent[-2]["avatar_id"] == "new"
+    finally:
+        release.set()
+        her.stop()
+
+
+async def test_hotspot_toggle_only_requests_desktop_change(her):
+    requests = []
+    her.set_pan = requests.append
+    link = session()
+    her.connected(link, Device(b"protect1", "phone", bytes(32), 0))
+    link.on_message({"type": "bt-pan", "on": True})
+    her.bt_pan_protected = False
+    link.on_message({"type": "bt-pan", "on": True})
+    assert requests == [True] and her._state()["bt_pan_protected"] is False
+
+
 async def test_role_switch_only_sends_state_and_keeps_waiting_messages(her):
     phone, link = Device(b"device07", "phone", bytes(32), 0), session()
     her.paired(phone)
-    await her._sync_health({"name": "角色甲", "character": "first"}, her._state())
+    her._sync_health({"name": "角色甲", "character": "first"}, her._state())
     her._written({"text": "还没送到的话"})
     outbox = her.phones[phone.dev].outbox
     outbox.put({"type": "her", "id": "legacy", "t": 1, "text": "没有角色标记的旧消息"})
 
     her.connected(link, phone)
-    await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
+    her._sync_health({"name": "角色甲", "character": "second"}, her._state())
     link.on_message({"type": "hello", "app": "open"})
     assert [(m["type"], m["character"]) for m in link.sent[:-2]] == [
         ("state", "first"), ("state", "second"), ("state", "second")]
@@ -170,11 +294,11 @@ async def test_pending_message_cannot_go_to_a_different_character(her):
     phone, link = Device(b"device08", "phone", bytes(32), 0), session()
     her.connected(link, phone)
     item = {"type": "say", "id": "a1", "t": 1, "text": "留给第一位", "her": "角色甲", "character": "first"}
-    await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
+    her._sync_health({"name": "角色甲", "character": "second"}, her._state())
     link.on_message(item)
     await asyncio.sleep(0)
     assert her.client.asked == []
-    await her._sync_health({"name": "角色甲", "character": "first"}, her._state())
+    her._sync_health({"name": "角色甲", "character": "first"}, her._state())
     link.on_message(item)
     await settle()
     assert {"type": "got", "ids": ["a1"], "her": "角色甲", "character": "first"} in link.sent
@@ -511,20 +635,20 @@ async def test_sync_health_forwards_sensory_gates_to_phone_state(her):
         "device_state": True,
         "haptics": True,
     }
-    await her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
+    her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
     assert link.sent[-1]["type"] == "state"
     assert link.sent[-1]["gates"] == gates
 
     count = len(link.sent)
-    await her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
+    her._sync_health({"name": "她", "sensory_gates": gates}, her._state())
     assert len(link.sent) == count
 
     updated = {**gates, "health_sleep": False, "motion_activity": True}
-    await her._sync_health({"name": "她", "sensory_gates": updated}, her._state())
+    her._sync_health({"name": "她", "sensory_gates": updated}, her._state())
     assert link.sent[-1]["gates"] == updated
-    await her._sync_health({"name": "她"}, her._state())
+    her._sync_health({"name": "她"}, her._state())
     assert link.sent[-1]["gates"] == Her._DEFAULT_DENY_GATES
-    await her._sync_health({"name": "她", "awake": False, "sensory_gates": gates}, her._state())
+    her._sync_health({"name": "她", "awake": False, "sensory_gates": gates}, her._state())
     assert not link.sent[-1]["awake"] and link.sent[-1]["gates"] == Her._DEFAULT_DENY_GATES
 
 

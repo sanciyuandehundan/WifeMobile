@@ -9,6 +9,7 @@
 | 场景 | 桥与宿主之间的交互 |
 |---|---|
 | 在场 | `health` 同步 `name`、`character`、`awake`、`mobile_sleep`、`sensory_gates`。`subscribe` 更新上下文、音频归属和通话设备，`presence` 指示离席。 |
+| 头像 | `health.avatar_id` 非空时，桥向 `avatar` 请求同 ID 的标准 Base64 JPEG，转为 WifeLink 的 b64。当前宿主未提供 ID 时，桥按角色选用电脑端设置的备用 JPEG。 |
 | 聊天 | `stt` 上传 16 kHz 单声道 WAV，`speaker=phone`。`see` 上传 JPEG，照片描述放入 `input.seen`。`input` 使用消息 ID 并等待回复，按需用 `tts` 取 WAV。 |
 | 实时语音 | `send_uplink_audio` 连续发送同一流号的 PCM16，空块结束。下行 `binary.start`、音频块和 `binary.end` 交由 SDK 分派，播放进度与结果回报 `audio-result`。 |
 | 耳机与哄睡 | `mobile.relay` 申请、续租和释放播放路径，`mobile.sleep` 设置或查询哄睡。`relay.script` 按流号匹配定位。 |
@@ -133,6 +134,9 @@ iPhone 本轮拨号 5 秒无应答且已配置邮箱时，执行 `LOGIN → LIST
 |---|---|
 | 手机→电脑 | `{"type":"hello","app","avatar_id","voice_replies","device_state","sleep"}` 会话开始和切换时：`open` App 在前台、`standby` 后台保持连接、`fetch` 后台刷新来取消息。可选的 `avatar_id` 是手机已缓存的头像 ID；`voice_replies:true` 希望她在电脑上说的话也附语音，默认关闭 |
 | 手机→电脑 | `{"type":"prefs","voice_replies","device_state"}` 更新语音偏好和手机设备状态授权。自动播放只保存在手机上 |
+| 手机→电脑 | `{"type":"state","avatar_id"}` 主动刷新宿主状态，携带已解码的头像 ID。连接、`hello` 和聊天上行也会刷新 `health`。 |
+| 手机→电脑 | `{"type":"bt-pan","on":true}` 请求电脑切换热点保护，最终状态以电脑复查的 `state.bt_pan_protected` 为准。 |
+| 手机→电脑 | `{"type":"relay-retry"}` 用户手动重开中转。采集失败后暂停所有线路的采集，直到手动重开或更换播放设备。 |
 | 手机→电脑 | `{"type":"pace","ping"}` 改 ping 的节奏 |
 | 手机→电脑 | `{"type":"say","id","t","text","voice"}` 打字给她；`voice=true`：要她也用她的声音回（手机上开了“她总是用语音回”），可以没有 |
 | 手机→电脑 | `{"type":"voice","id","t","ms","opus"}` 他的一段语音 |

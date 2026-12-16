@@ -14,6 +14,16 @@ class ChatTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun connectionDoesNotDependOnPlaybackOrAvatar() {
+        val screen = Screen(connected = true, awake = false, muted = true, avatarId = "new")
+        assertEquals("已连上电脑", screen.connectionStatus)
+        assertEquals("", screen.cachedAvatarId)
+        assertEquals("已连上电脑", screen.copy(sleeping = true, connecting = true).connectionStatus)
+        assertEquals("正在连接", Screen(connecting = true).connectionStatus)
+        assertEquals("未连接电脑", Screen().connectionStatus)
+    }
+
+    @Test
     fun migrationKeepsLegacyMessagesAndAttachmentsOutOfActiveRoles() {
         val root = temporary.root
         val roles = File(root, "characters")

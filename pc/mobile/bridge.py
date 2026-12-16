@@ -23,6 +23,7 @@ class Bridge(QObject):
     show = Signal()
     mail_note = Signal(str)
     pan_changed = Signal(object)
+    pan_requested = Signal(bool)
 
     def __init__(self, root: Path) -> None:
         super().__init__()
@@ -62,7 +63,7 @@ class Bridge(QObject):
 
     async def _her(self) -> None:
         self.her = Her(self.root / "data" / "chat", list(self.store.devices.values()), store=self.store,
-                       here=self.link.here, changed=self.changed.emit)
+                       here=self.link.here, changed=self.changed.emit, set_pan=self.pan_requested.emit)
         self.her.start()
 
     def stop(self) -> None:

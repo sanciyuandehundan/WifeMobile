@@ -46,6 +46,7 @@ class Phone:
     sleep: bool = False
     voice_replies: bool = False
     device_state: bool = False
+    avatar_id: str | None = None  # hello 后才知道手机已有哪张图
     ble_waiting: str | None = None
     ble_connected_at: float | None = None
     ble_disconnected_at: float | None = None
@@ -99,7 +100,7 @@ class Bed:
 
 
 class Her:
-    def __init__(self, folder: Path, devices=(), *, store=None, here=None, changed=lambda: None) -> None:
+    def __init__(self, folder: Path, devices=(), *, store=None, here=None, changed=lambda: None, set_pan=None) -> None:
         """启动时为每部已配对手机初始化发件箱，离线期间她说的话会留在发件箱等手机连上。"""
         self.folder = folder
         self.loop = asyncio.get_running_loop()
@@ -108,7 +109,9 @@ class Her:
         self.character = ""
         self.avatar_id = ""
         self.avatar: dict | None = None
-        self._avatar_unavailable = False
+        self._avatar_retry = 0.
+        self._avatar_task: asyncio.Task | None = None
+        self.set_pan = set_pan
         self.store = store
         self.here, self.changed = here, changed
         self.phones: dict[bytes, Phone] = {}
@@ -122,6 +125,8 @@ class Her:
         self._stream_turns: dict[int, int] = {}
         self._turns: dict[int, tuple[dict, list[Phone]]] = {}
         self._connection: asyncio.Task | None = None
+        self._poll: asyncio.Task | None = None
+        self._waiting_state: dict[bytes, Phone] = {}
         self._subscription_lock = asyncio.Lock()
         self.relay = None if store is None else Relay(
             lambda: store.devices, store.settings,
@@ -146,6 +151,10 @@ class Her:
         self._end_call()
         if self._connection is not None:
             self._connection.cancel()
+        if self._poll is not None:
+            self._poll.cancel()
+        if self._avatar_task is not None:
+            self._avatar_task.cancel()
         if self.client is not None:
             self.client.close()
 
@@ -157,7 +166,7 @@ class Her:
         session.on_audio = lambda seq, frame: self._audio(phone, seq, frame)
         if self.relay is not None:
             session.on_relay = lambda data: self.relay.wireless(phone, data)
-        session.message(self._state())
+        self._request_state(phone)
 
     def _now(self) -> float:
         return time.time()
@@ -168,7 +177,7 @@ class Her:
             phone.usb = wire
             phone.ble_waiting = None
             phone.ble_disconnected_at = None
-            wire.message(self._state())
+            self._request_state(phone)
             if self.here is not None:
                 wire.message(self.here())
             self._send_waiting(phone)
@@ -197,7 +206,7 @@ class Her:
                     away_minutes = max(1, round(elapsed_s / 60.0))
                     asyncio.create_task(self._emit_ble_returned_room(phone, away_minutes, ts=now))
             if not phone.usb_connected and not phone.wireless:
-                wire.message(self._state())
+                self._request_state(phone)
                 if self.here is not None:
                     wire.message(self.here())
         else:
@@ -255,7 +264,10 @@ class Her:
     def _phone(self, device: Device) -> Phone:
         if device.dev not in self.phones:
             self.phones[device.dev] = Phone(device, Outbox(self.folder / device.dev.hex()))
-        return self.phones[device.dev]
+        phone = self.phones[device.dev]
+        if not phone.connected:
+            phone.avatar_id = None
+        return phone
 
     _DEFAULT_DENY_GATES = {
         "camera": False,
@@ -305,7 +317,12 @@ class Her:
             if kind == "call" and message.get("on"):
                 phone.send({"type": "call", "note": "连上无线网络就能通话，现在可以发语音"})
             return
-        if self.relay is not None and kind == "relay":
+        if kind == "bt-pan" and self.set_pan and isinstance(message.get("on"), bool):
+            if self.bt_pan_protected is not None and message["on"] != self.bt_pan_protected:
+                self.set_pan(message["on"])
+        elif self.relay is not None and kind == "relay-retry":
+            self.relay.retry()
+        elif self.relay is not None and kind == "relay":
             self.relay.listen(phone, message.get("on") is True)
         elif self.relay is not None and kind == "relay-record" and isinstance(message.get("data"), str):
             try:
@@ -325,11 +342,13 @@ class Her:
             phone.sleep = bool(message.get("sleep"))
             phone.voice_replies = message.get("voice_replies") is True
             phone.device_state = message.get("device_state") is True
-            phone.send(self._state())
-            if self.avatar and message.get("avatar_id") != self.avatar_id:
-                phone.send(self.avatar)
+            phone.avatar_id = message.get("avatar_id") or ""
+            self._request_state(phone)
             self._send_waiting(phone)
             self._listen()
+        elif kind == "state":
+            phone.avatar_id = message.get("avatar_id") or ""
+            self._request_state(phone)
         elif kind == "prefs":
             phone.voice_replies = message.get("voice_replies") is True
             phone.device_state = message.get("device_state") is True
@@ -350,6 +369,8 @@ class Her:
             phone.talked.append(message)
             if len(phone.talked) == 1:
                 asyncio.create_task(self._talk(phone))
+            elif self._connection is not None:
+                self._refresh()
         elif kind == "call":
             on, near = bool(message.get("on")), bool(message.get("near", True))
             if on and self.call is not None and self.call.phone is phone:
@@ -381,9 +402,11 @@ class Her:
             item = phone.talked[0]
             attempts = int(item.get("_attempts", 0))
             try:
+                if self._connection is not None:
+                    await self._refresh()
                 if self.client is not None and phone.outbox.seen(item["id"]):
                     self._got(phone, item)
-                elif self.client is not None and self._matches_role(item):
+                elif self.client is not None and self.awake and self._matches_role(item):
                     await self._answer(phone, item)
                 phone.talked.pop(0)
             except Exception as exc:
@@ -821,52 +844,101 @@ class Her:
                     pass
 
     # ── 与电脑宿主 Wife 同步 ──
+    def _request_state(self, phone):
+        if self._connection is None:
+            self._send_state(phone)
+            return
+        self._waiting_state[phone.device.dev] = phone
+        self._refresh()
+
+    def _send_state(self, phone):
+        phone.send(self._state())
+        self._send_avatar(phone)
+
+    def _send_avatar(self, phone):
+        if self.avatar and phone.avatar_id not in (None, self.avatar_id) and phone.send(self.avatar):
+            phone.avatar_id = self.avatar_id
+
+    def _refresh(self):
+        if self._poll is None or self._poll.done():
+            self._poll = asyncio.create_task(self._poll_health())
+        return self._poll
+
     async def _connect(self) -> None:
         while True:
-            try:
-                before = self._state()
-                if self.client is None:
-                    health = await asyncio.to_thread(self._subscribe)
-                else:
-                    health = await asyncio.to_thread(self.client.health)
-                if not self.awake and self.phones and health.get("awake", True):
-                    await self._refresh_voiceprints()
-                await self._sync_health(health, before)
-            except Exception as exc:
-                if self.awake is not False:
-                    self._drop_bed(stop_source=False)
-                    logger.info("Wife 没有醒着（%s），过一会儿再试", exc)
-                    self.awake = False
-                    self.gates = None
-                    self._tell_all(self._state())
+            await self._refresh()
             await asyncio.sleep(10)
 
-    async def _sync_health(self, health: dict, before: dict) -> None:
+    async def _poll_health(self):
+        before = self._state()
+        try:
+            health = await asyncio.to_thread(self._subscribe if self.client is None else self.client.health)
+        except Exception as exc:
+            if self.awake is not False:
+                self._drop_bed(stop_source=False)
+                logger.info("Wife 没有醒着（%s），过一会儿再试", exc)
+                self.awake = False
+                self.gates = None
+            self._publish_state(before)
+        else:
+            self._sync_health(health, before)
+            if not before["awake"] and self.awake and self.phones:
+                asyncio.create_task(self._refresh_voiceprints())
+
+    def _publish_state(self, before):
+        targets = self.phones if self._state() != before else self._waiting_state
+        for phone in targets.values():
+            self._send_state(phone)
+        self._waiting_state.clear()
+
+    def _sync_health(self, health: dict, before: dict) -> None:
         self.name = health.get("name") or ""
-        self.character = health.get("character") or ""
+        self.character = str(health.get("character") or "")
         self.sleep_supported = bool(health.get("mobile_sleep"))
         raw = health.get("sensory_gates")
         self.gates = {key: raw.get(key) is True for key in self._DEFAULT_DENY_GATES} if isinstance(raw, dict) else None
         self.awake = health.get("awake", True) is True
-        avatar_id = health.get("avatar_id") or ""
+        avatar_id = str(health.get("avatar_id") or "")
+        local = None
+        if not avatar_id and self.store:
+            local = self.store.settings.get("avatars", {}).get(self.character or self.name)
+            if local:
+                avatar_id = local["id"]
         if avatar_id != self.avatar_id:
-            self.avatar_id, self.avatar, self._avatar_unavailable = avatar_id, None, False
-        if self._state() != before:
-            self._tell_all(self._state())
-        if not avatar_id or self.avatar or self._avatar_unavailable:
-            return
+            if self._avatar_task:
+                self._avatar_task.cancel()
+                self._avatar_task = None
+            self.avatar_id, self.avatar, self._avatar_retry = avatar_id, local, 0.
+        self._publish_state(before)
+        if (avatar_id and not self.avatar and self.loop.time() >= self._avatar_retry
+                and (self._avatar_task is None or self._avatar_task.done())):
+            self._avatar_task = asyncio.create_task(self._fetch_avatar(avatar_id))
+
+    async def _fetch_avatar(self, avatar_id):
         try:
             image = await asyncio.to_thread(self.client.request, "avatar", {}, timeout=5)
-            if image.get("avatar_id") == avatar_id and image.get("jpeg"):
-                self.avatar = {"type": "avatar", "id": avatar_id, "jpeg": b64(base64.b64decode(image["jpeg"], validate=True))}
-                self._tell_all(self.avatar)
+            if isinstance(image, dict) and str(image.get("avatar_id")) == avatar_id and image.get("jpeg"):
+                jpeg = base64.b64decode(image["jpeg"], validate=True)
+                self.avatar = {"type": "avatar", "id": avatar_id, "jpeg": b64(jpeg)}
+                for phone in self.phones.values():
+                    if phone.device.dev not in self._waiting_state:
+                        self._send_avatar(phone)
         except WifeError as exc:
             if exc.status == 404:
-                self._avatar_unavailable = True
+                self._avatar_retry = self.loop.time() + 30
             else:
                 logger.debug("头像暂时取不到：%s", exc)
-        except (OSError, TimeoutError, ValueError) as exc:
+        except (OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug("头像暂时取不到：%s", exc)
+
+    def set_avatar(self, role, jpeg):
+        avatars = dict(self.store.settings.get("avatars", {}))
+        if jpeg:
+            avatars[role] = {"type": "avatar", "id": "mobile-" + item_id(), "jpeg": b64(jpeg)}
+        else:
+            avatars.pop(role, None)
+        self.store.set(avatars=avatars)
+        self._refresh()
 
     def _subscribe(self) -> dict:
         client = Client(ADDON_ID, timeout=10)

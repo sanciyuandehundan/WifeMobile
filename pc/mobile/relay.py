@@ -122,12 +122,13 @@ class Relay:
         self.waiting = set()
         self.capture = None
         self.capture_task = None
+        self.capture_failed = False
         self.tasks = []
         self.changed = asyncio.Event()
 
     def start(self):
         self.tasks = [asyncio.create_task(self._usb()), asyncio.create_task(self._bluetooth()),
-                      asyncio.create_task(self._watch())]
+                      asyncio.create_task(self._watch()), asyncio.create_task(self._pulse())]
 
     async def stop(self):
         for task in self.tasks:
@@ -225,15 +226,18 @@ class Relay:
             if path is not None:
                 self._remove(path)
             return
-        if path is None or path.fault:
-            if path is not None:
-                self._remove(path)
-            if not self.settings.get("relay_endpoint"):
-                phone.send({"type": "relay-status", "note": "先在电脑上选一个播放设备"})
-                return
+        if path is None:
             wire = Wireless(phone, lambda: self.settings.get("relay_remote", False))
             if wire.allowed():
                 self._new_path(wire, "wireless").control("offer")
+            else:
+                phone.send({"type": "relay-status", "note": "当前网络未开启电脑声音转发"})
+
+    def retry(self):
+        self.capture_failed = False
+        for path in self.paths:
+            path.fault = False
+        self.changed.set()
 
     def ended(self, session):
         for path in list(self.paths):
@@ -268,8 +272,12 @@ class Relay:
         if action == "ready":
             was = path.ready
             path.ready = asyncio.get_running_loop().time() if message.get("on") is True else -100.
-            if path.ready < 0:
-                path.fault = False
+            if was < 0 <= path.ready:
+                if not self.settings.get("relay_endpoint"):
+                    path.control("error", note="先在电脑上选一个播放设备")
+                elif self.capture_failed and not path.fault:
+                    path.fault = True
+                    path.control("error", note="采集已暂停，请更换播放设备或重开中转")
             if (path is not self.active and path.ready > was + 2) or (path is self.active and path.ready < 0):
                 self.changed.set()
         elif action == "bye":
@@ -297,12 +305,19 @@ class Relay:
         candidates = [p for p in self.paths if not p.fault and now - p.ready < 2.5
                       and self.devices().get(p.wire.device.dev) is p.wire.device
                       and (p.usb or (p.bluetooth and bt_enabled) or (p.kind == "wireless" and p.wire.allowed()))]
-        if not self.settings.get("relay_endpoint") or not candidates:
+        if self.capture_failed or not self.settings.get("relay_endpoint") or not candidates:
             return None
         best = max(p.priority for p in candidates)
         if self.active in candidates and self.active.priority == best:
             return self.active
         return next(p for p in candidates if p.priority == best)
+
+    async def _pulse(self):
+        while True:
+            for path in self.paths:
+                if path.chat:
+                    path.control("pulse")
+            await asyncio.sleep(1)
 
     async def _watch(self):
         endpoint = None
@@ -313,11 +328,11 @@ class Relay:
             endpoint_changed = endpoint != selected
             endpoint = selected
             if endpoint_changed:
+                self.capture_failed = False
                 for path in self.paths:
                     path.fault = False
-            for path in self.paths:
-                if path.chat:
-                    path.control("pulse")
+                    if not selected and path.ready >= 0:
+                        path.control("error", note="先在电脑上选一个播放设备")
             wanted = self._choose(now)
             if wanted is not self.active or wanted and endpoint_changed:
                 await self._switch(wanted)
@@ -376,7 +391,8 @@ class Relay:
             process, self.capture = self.capture, None
             await relay_capture.stop(process)
         if old is not None:
-            old.control("inactive")
+            if not old.fault:
+                old.control("inactive")
             for sid in self.waiting:
                 self.result(sid, False, 0)
             self.streams.clear()
@@ -391,7 +407,12 @@ class Relay:
         self.active = wanted
         try:
             await self._lease(wanted, True)
-            self.capture = await self.open_capture(self.settings["relay_endpoint"])
+            try:
+                self.capture = await self.open_capture(self.settings["relay_endpoint"])
+            except (OSError, EOFError, asyncio.TimeoutError, ValueError) as exc:
+                self.capture_failed = True
+                await self._failed(wanted, exc)
+                return
             wanted.media += 1
             wire = wanted.wire
             wanted.media_ms = (20 if isinstance(wire, BLE) and wire.media_20ms
@@ -406,10 +427,8 @@ class Relay:
         path.fault = True
         note = str(exc) or "电脑音频采集没有回应"
         logger.warning("电脑音频中转停止：%s", note)
-        path.control("error", note="暂时听不到电脑的声音，请检查播放设备和连接设置")
+        path.control("error", note="未抓到电脑播放设备，请重新选择或重开中转" if self.capture_failed else "声音中转暂停，请重开中转")
         await self._switch(None)
-        if path.usb:
-            path.wire.close()
 
     async def _media(self, path, process):
         try:
@@ -420,8 +439,9 @@ class Relay:
                 if not path.send(MEDIA, path.media, sample=sample, payload=opus.encode(pcm) if opus else pcm):
                     break
         except (OSError, EOFError, ValueError) as exc:
+            self.capture_failed = True
             logger.info("播放设备已断开：%s", exc)
-            path.control("error", note="播放设备已断开")
+            path.control("error", note="播放设备已断开，请重新选择或重开中转")
         path.fault = True
         self.changed.set()
 

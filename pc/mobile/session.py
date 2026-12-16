@@ -69,7 +69,8 @@ class Session:
         return True
 
     def relay_message(self, data: bytes) -> bool:
-        if self.closed or len(data) > 16368 or len(self._waiting) > 64:
+        # 轨道 0 的邀请和错误只发一次，聊天大包排队时也要送达。
+        if self.closed or len(data) > 16368 or (len(self._waiting) > 64 and data[:1] != b"\0"):
             return False
         self.message({"type": "relay-record", "data": b64(data)})
         return True

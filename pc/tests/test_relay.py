@@ -624,7 +624,8 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
     monkeypatch.setattr(relay_capture, "stop", stop)
     relay.open_capture = capture
     her.client = Addon()
-    await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
+    await her._avatar_task
     pending = {"type": "her", "id": "saved", "t": 1, "text": "留给你的话"}
     her._keep(pending, list(her.phones.values()))
     phone = her.phones[device.dev]
@@ -680,3 +681,62 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
     finally:
         await relay.stop()
     check_rows([])
+
+
+async def test_capture_failure_stays_idle_across_ready_and_listen_until_retry(caplog):
+    device = Device(b"faultusb", "phone", bytes(32), 0)
+    events, opens, leases = [], [], []
+
+    async def lease(_, body):
+        leases.append(body["ready"])
+        return {"ready": body["ready"]}
+
+    async def capture(endpoint):
+        opens.append(endpoint)
+        raise OSError("没能听到电脑的声音，请重新选择播放设备")
+
+    def send(data, **kwargs):
+        events.append(json.loads(fields(data)[-1])["action"])
+        return True
+
+    relay = Relay(lambda: {device.dev: device}, {"relay_endpoint": "broken"}, lease, None, open_capture=capture)
+    phone = SimpleNamespace(device=device, wireless=True, session=SimpleNamespace(
+        addr=("192.168.1.2", 1), closed=False, relay_message=send))
+    relay.listen(phone, True)
+    wifi = relay.paths[0]
+    usb = relay._new_path(SimpleNamespace(device=device, send=send), "usb")
+    usb.chat = True
+    now = asyncio.get_running_loop().time()
+    wifi.ready = usb.ready = now
+    await relay._switch(usb)
+    for _ in range(6):
+        relay.listen(phone, True)
+        for path in relay.paths:
+            relay._receive(path, record(CONTROL, path.route, payload=metadata({"action": "ready", "on": True})))
+        assert relay._choose(now) is None
+    assert relay.paths == [wifi, usb] and usb.chat and relay.active is None
+    assert opens == ["broken"] and leases == [True, False]
+    assert events == ["offer", "error"] and caplog.text.count("电脑音频中转停止") == 1
+    relay.retry()
+    assert relay._choose(now) is usb
+    await relay._switch(wifi)
+    relay.listen(phone, True)
+    assert relay.paths[0] is wifi and relay._choose(now) is None
+
+
+def test_usb_audio_backpressure_preserves_chat():
+    sent = []
+    writer = SimpleNamespace(is_closing=lambda: False, write=sent.append,
+                             transport=SimpleNamespace(get_write_buffer_size=lambda: 9000))
+    wire = USB(None, writer, bytes(64), None)
+    wire.session = True
+    assert wire.send(record(PC_MEDIA, 1)) and not sent
+    assert wire.message({"type": "state"}) and len(sent) == 1 and not wire.closed
+
+
+def test_wireless_offer_survives_large_chat_backlog():
+    link = Session(lambda *_: None, bytes(4), bytes(32), bytes(32), ("192.168.1.2", 18766))
+    link.message({"type": "her", "opus": "a" * 110000})
+    assert len(link._waiting) > 64
+    assert not link.relay_message(record(SCRIPT, 1))
+    assert link.relay_message(record(CONTROL, 1, payload=metadata({"action": "offer"})))

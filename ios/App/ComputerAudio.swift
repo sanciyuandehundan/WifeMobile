@@ -46,7 +46,6 @@ final class ComputerAudio: ObservableObject {
     var activity: String? { active.map { $0.via.label + (settling ? " · 哄睡中" : " · 正在耳机里播放") } }
     private var lastPulse = 0.0
     private var lastReady = 0.0
-    private var lastListen = 0.0
     private var nextPrepare = 0.0
     private var interrupted = false
     private var recording = false
@@ -95,14 +94,13 @@ final class ComputerAudio: ObservableObject {
             wantsBed = false
             return
         }
-        status = "等电脑连接"
-        do { try usb.start() } catch { status = "数据线暂时连不上，试试无线连接" }
+        status = "正在准备耳机中转"
+        session?.message(["type": "relay", "on": true])
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
         timer.setEventHandler { [weak self] in self?.tick() }
         timer.resume()
         self.timer = timer
-        lastListen = -100
         lastReady = -100
         nextPrepare = 0
         prepare()
@@ -112,7 +110,7 @@ final class ComputerAudio: ObservableObject {
         if self.session === session { return }
         lost(.wireless)
         self.session = session
-        lastListen = -100
+        if enabled { session?.message(["type": "relay", "on": true]) }
     }
 
     func usbEnded() { lost(.usb) }
@@ -193,7 +191,7 @@ final class ComputerAudio: ObservableObject {
         offered.removeValue(forKey: via)
         if active?.via == via {
             clear()
-            status = "正在重新连接"
+            status = "声音中转已暂停"
         }
     }
 
@@ -241,7 +239,7 @@ final class ComputerAudio: ObservableObject {
         nextPrepare = now + 2
         do {
             try mixer.start(effect)
-            status = "耳机就绪，等电脑切换"
+            status = "耳机就绪，正在准备电脑声音"
             lastReady = -100
         } catch {
             status = (error as? MicEncoder.Problem)?.errorDescription ?? "耳机声音没能打开，请重新连接"
@@ -301,8 +299,9 @@ final class ComputerAudio: ObservableObject {
             }
             lastPulse = now
         case "inactive", "error":
+            guard action == "error" || active == path else { return }
             if active == path { clear() }
-            if active == nil { status = (body["note"] as? String) ?? "等电脑连接" }
+            if active == nil { status = (body["note"] as? String) ?? "声音中转已暂停" }
         case "sleep":
             if active == path {
                 settling = body["on"] as? Bool ?? false
@@ -316,17 +315,13 @@ final class ComputerAudio: ObservableObject {
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         if now >= nextPrepare && PhoneAudio.shared.stereoHeadphones { prepare() }
-        if now - lastListen >= 2 {
-            lastListen = now
-            session?.message(["type": "relay", "on": true])
-        }
         if now - lastReady >= 0.75 {
             lastReady = now
             offered.values.forEach { send($0, "ready", info: ["on": mixer.running]) }
         }
         if active != nil && now - lastPulse > 3 {
             clear()
-            status = "电脑没有回应，等它重新连接"
+            status = "电脑声音中断，中转已暂停"
         }
         mixer.tick()
         if tracking != mixer.pose.tracking { tracking = mixer.pose.tracking }

@@ -89,15 +89,14 @@ struct PresenceAvatar: View {
     let size: CGFloat
 
     var body: some View {
-        let awake = wife.connected && wife.awake == true
-        let glow = awake ? P.awake : P.muted
-        let breathe = awake && !reduceMotion && pulse
+        let glow = wife.connected ? P.awake : P.muted
+        let breathe = wife.connected && !reduceMotion && pulse
         Avatar(name: wife.her, image: wife.avatar, size: size)
             .overlay(Circle().stroke(glow, lineWidth: 2))
             .background {
                 Circle().fill(glow.opacity(breathe ? 0.16 : 0.07))
                     .scaleEffect(breathe ? 1.22 : 1.08)
-                    .animation(awake && !reduceMotion ? .easeInOut(duration: 2.4).repeatForever(autoreverses: true) : nil,
+                    .animation(wife.connected && !reduceMotion ? .easeInOut(duration: 2.4).repeatForever(autoreverses: true) : nil,
                                value: breathe)
             }
             .overlay(alignment: .bottomTrailing) {

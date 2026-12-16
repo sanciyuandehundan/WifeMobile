@@ -36,6 +36,9 @@ data class Screen(
     val paired: Boolean = false,
     val computer: String = "",
     val her: String = "她",
+    val avatarId: String = "",
+    val avatar: Bitmap? = null,
+    val panProtected: Boolean? = null,
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val awake: Boolean? = null,           // is she awake on the computer
@@ -52,7 +55,14 @@ data class Screen(
     val voiceprints: Int = 0,
     val enrolling: String = "",           // what the computer said about the last voiceprint recording
     val note: String = "",
-)
+) {
+    val connectionStatus: String get() = when {
+        connected -> "已连上电脑"
+        connecting -> "正在连接"
+        else -> "未连接电脑"
+    }
+    val cachedAvatarId: String get() = if (avatar == null) "" else avatarId
+}
 
 /** The app's one state: the link to the computer and the session on it (kept by LinkService), the conversation,
  *  and calls. */
@@ -98,11 +108,13 @@ object Wife {
     fun refresh() {
         val saved = keep.load()
         val here = saved.optJSONObject("here") ?: JSONObject()
-        showRole(saved.optString("her"), saved.optString("character"))
+        showRole(saved.optString("her"), saved.optString("character"), saved.optString("avatar_id"))
         screen.update { it.copy(paired = saved.has("key"), computer = here.optString("name")) }
     }
 
-    private fun showRole(name: String, character: String) {
+    private fun avatarFile(id: String) = File(app.cacheDir, "wife-avatar-${Chat.characterKey(id, "")}.jpg")
+
+    private fun showRole(name: String, character: String, avatarId: String) {
         this.character = character
         val key = Chat.characterKey(character, name) ?: "unassigned"
         val changed = key != chat.key
@@ -110,20 +122,28 @@ object Wife {
             chat = Chat(File(characters, key))
             Player.stop()
         }
-        screen.update { it.copy(her = name.ifEmpty { "她" }, items = chat.items, typing = if (changed) "" else it.typing) }
+        val current = screen.value
+        val avatar = when {
+            avatarId.isEmpty() -> null
+            avatarId == current.avatarId -> current.avatar
+            else -> BitmapFactory.decodeFile(avatarFile(avatarId).path)
+        }
+        screen.update { it.copy(her = name.ifEmpty { "她" }, avatarId = avatarId, avatar = avatar,
+                                items = chat.items, typing = if (changed) "" else it.typing) }
     }
 
     private fun rememberRole(message: JSONObject) {
         val name = message.optString("name")
         val character = message.optString("character")
+        val avatarId = message.optString("avatar_id")
         Chat.characterKey(character, name) ?: return
         val saved = keep.load()
-        if (saved.optString("her") != name || saved.optString("character") != character) {
+        if (saved.optString("her") != name || saved.optString("character") != character || saved.optString("avatar_id") != avatarId) {
             keep.update {
-                it.put("her", name).put("character", character)
+                it.put("her", name).put("character", character).put("avatar_id", avatarId)
             }
         }
-        showRole(name, character)
+        showRole(name, character, avatarId)
     }
 
     private fun chatStore(message: JSONObject): Chat {
@@ -177,7 +197,7 @@ object Wife {
             link.session = null
             if (screen.value.call) stopCall(tell = false)
             stopBedtime()
-            screen.update { it.copy(connected = false, sleepAvailable = false, typing = "") }
+            screen.update { it.copy(connected = false, awake = null, panProtected = null, sleepAvailable = false, typing = "") }
         }
     }
 
@@ -200,6 +220,11 @@ object Wife {
 
     private fun hello(open: Boolean) =
         JSONObject().put("type", "hello").put("app", if (open) "open" else "standby").put("sleep", true)
+            .put("avatar_id", screen.value.cachedAvatarId).put("voice_replies", screen.value.voiceReplies)
+
+    fun setPanProtection(on: Boolean) {
+        session?.message(JSONObject().put("type", "bt-pan").put("on", on))
+    }
 
     // ── what the computer says ──
 
@@ -210,10 +235,19 @@ object Wife {
                 rememberRole(message)
                 screen.update {
                     it.copy(awake = message.optBoolean("awake"), away = message.optBoolean("away"),
+                            panProtected = message.opt("bt_pan_protected") as? Boolean,
                             sleepAvailable = message.optBoolean("sleep"),
                             voiceprints = message.optInt("voiceprint", it.voiceprints))
                 }
                 if (message.optBoolean("awake")) resend()
+            }
+            "avatar" -> {
+                val id = message.optString("id")
+                if (id.isEmpty() || id != screen.value.avatarId || screen.value.avatar != null) return
+                val jpeg = try { Crypto.unb64(message.optString("jpeg")) } catch (_: IllegalArgumentException) { return }
+                val image = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+                screen.update { it.copy(avatar = image) }
+                try { avatarFile(id).writeBytes(jpeg) } catch (_: java.io.IOException) { /* 保留内存头像 */ }
             }
             "sleep" -> {
                 if (message.optBoolean("on")) startBedtime() else stopBedtime()
@@ -311,7 +345,11 @@ object Wife {
         val appended = chat.add(item, voice, photo)
         shown()
         val s = session
-        if (s != null && screen.value.awake == true) s.message(wire(appended)) else connectNow()
+        when {
+            s == null -> connectNow()
+            screen.value.awake == true -> s.message(wire(appended))
+            else -> s.message(JSONObject().put("type", "state").put("avatar_id", screen.value.cachedAvatarId))
+        }
     }
 
     private fun wire(item: Item): JSONObject {

@@ -51,7 +51,7 @@ struct ChatView: View {
             PresenceAvatar(size: 46)
             VStack(alignment: .leading, spacing: 3) {
                 Text(wife.her).font(.headline).foregroundStyle(P.text)
-                Text(player.playing == nil ? wife.presence : "在听语音…")
+                Text(wife.connectionStatus)
                     .font(.footnote).foregroundStyle(settling ? P.nightLight : P.muted)
             }
             .lineLimit(1).minimumScaleFactor(0.8)
@@ -134,9 +134,6 @@ struct ChatView: View {
     var quickActions: some View {
         HStack(spacing: 2) {
             quick(speaking ? "打字" : "说话", speaking ? "keyboard" : "mic", speaking) { speaking.toggle() }
-            quick(settling ? "停下哄睡" : "哄睡", settling ? "moon.fill" : "moon", settling) {
-                wife.toggleSleep()
-            }
             quick(wife.muted ? "打开声音" : "静音", wife.muted ? "speaker.slash.fill" : "speaker.wave.2", wife.muted) {
                 wife.muted.toggle()
             }
@@ -221,7 +218,7 @@ struct ListeningCards: View {
             Heading("听觉与身边感")
             Toggle("把电脑声音转到耳机", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
                 .disabled(wife.inCall || !wife.paired)
-            Text(relay.enabled ? (relay.activity ?? relay.status) : "在电脑上选好播放设备，戴上耳机就能听。")
+            Text(relay.activity ?? relay.status)
                 .font(.footnote).foregroundStyle(P.muted)
             Picker("姿势", selection: $relay.profile) {
                 ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.displayName).tag($0) }

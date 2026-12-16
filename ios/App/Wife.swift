@@ -22,8 +22,8 @@ final class Wife: ObservableObject {
     @Published private(set) var connectionVia: String?
     var connected: Bool { connectionVia != nil }
     var connectionStatus: String {
-        if let via = connectionVia { return "已连上（\(via)）" }
-        return connecting ? "正在连接…" : "没连上"
+        if connected { return "已连上电脑" }
+        return connecting ? "正在连接" : "未连接电脑"
     }
     @Published var connecting = false
     @Published var awake: Bool?
@@ -208,8 +208,11 @@ final class Wife: ObservableObject {
     private var avatarID = ""
     private var clearingVoiceprint = false
     private var enrollmentStart = 0
-    private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("wife-avatar.jpg")
+    private var avatarFile: URL {
+        let key = ChatCharacter.key(character: avatarID, name: "") ?? "none"
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("wife-avatar-\(key).jpg")
+    }
 
     init() {
         refresh()
@@ -239,11 +242,7 @@ final class Wife: ObservableObject {
         mailConfig = (saved["mail"] as? [String: Any]).flatMap { MailConfig(fields: $0) }
         computer = (saved["here"] as? [String: Any])?["name"] as? String ?? ""
         showRole(name: saved["her"] as? String ?? "", character: saved["character"] as? String ?? "")
-        let id = saved["avatar_id"] as? String ?? ""
-        if id != avatarID {
-            avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
-            avatarID = avatar == nil ? "" : id
-        }
+        selectAvatar(saved["avatar_id"] as? String ?? "")
     }
 
     private func showRole(name: String, character: String) {
@@ -272,13 +271,16 @@ final class Wife: ObservableObject {
         let character = message["character"] as? String ?? ""
         guard !name.isEmpty || !character.isEmpty else { return }
         let saved = keep.load()
-        if saved["her"] as? String != name || saved["character"] as? String != character {
+        let id = message["avatar_id"] as? String ?? ""
+        if saved["her"] as? String != name || saved["character"] as? String != character || saved["avatar_id"] as? String != id {
             keep.update {
                 $0["her"] = name
                 $0["character"] = character
+                $0["avatar_id"] = id
             }
         }
         showRole(name: name, character: character)
+        selectAvatar(id)
     }
 
     private func chatStore(for message: [String: Any]) -> Chat {
@@ -490,7 +492,7 @@ final class Wife: ObservableObject {
     }
 
     private func hello(_ app: String) -> [String: Any] {
-        ["type": "hello", "app": app, "need_mail": needsMail, "sleep": true, "avatar_id": avatarID,
+        ["type": "hello", "app": app, "need_mail": needsMail, "sleep": true, "avatar_id": avatar == nil ? "" : avatarID,
          "voice_replies": voiceReplies, "device_state": deviceStateEnabled]
     }
 
@@ -515,6 +517,7 @@ final class Wife: ObservableObject {
         if connectionVia != via { connectionVia = via }
         if connected && note == "确认电脑上的 Wife 开着，再连一次。" { note = "" }
         if !connected {
+            awake = nil
             pcBtPanProtected = nil
             sleepAvailable = false
             if enrollingBusy { enrollmentError("连接断了，请重新试一次") }
@@ -655,9 +658,6 @@ final class Wife: ObservableObject {
                 healthLifeMonitor.flushPendingSleepIfAuthorized()
             }
             rememberRole(message)
-            if let id = message["avatar_id"] as? String, id != avatarID, avatar != nil {
-                clearAvatar()
-            }
             if awake == true {
                 resend()
             } else {
@@ -673,17 +673,11 @@ final class Wife: ObservableObject {
                 }
             }
         case "avatar":
-            guard let id = message["id"] as? String, !id.isEmpty, id != avatarID,
+            guard let id = message["id"] as? String, !id.isEmpty, id == avatarID, avatar == nil,
                   let jpeg = (message["jpeg"] as? String).flatMap(Crypto.unb64),
                   let image = UIImage(data: jpeg) else { return }
-            do {
-                try jpeg.write(to: avatarFile, options: .atomic)
-                keep.update { $0["avatar_id"] = id }
-                avatarID = id
-                avatar = image
-            } catch {
-                note = "头像没能保存"
-            }
+            avatar = image
+            try? jpeg.write(to: avatarFile, options: .atomic)
         case "sleep":
             if message["on"] as? Bool == true {
                 startBedtime()
@@ -787,11 +781,10 @@ final class Wife: ObservableObject {
         }
     }
 
-    private func clearAvatar() {
-        avatarID = ""
-        avatar = nil
-        keep.update { _ = $0.removeValue(forKey: "avatar_id") }
-        try? FileManager.default.removeItem(at: avatarFile)
+    private func selectAvatar(_ id: String) {
+        guard id != avatarID else { return }
+        avatarID = id
+        avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
     }
 
     private func herSaid(_ message: [String: Any]) {
@@ -964,7 +957,9 @@ final class Wife: ObservableObject {
         items = chat.items
         if connected, awake == true {
             resend()
-        } else if !connected {
+        } else if connected {
+            send(["type": "state", "avatar_id": avatar == nil ? "" : avatarID])
+        } else {
             connect()
         }
     }
@@ -1178,9 +1173,14 @@ final class Wife: ObservableObject {
         if inCall { session?.message(["type": "call", "on": true, "near": near]) }
     }
 
+    func setPanProtection(_ on: Bool) {
+        send(["type": "bt-pan", "on": on])
+    }
+
     func setComputerAudio(_ on: Bool) {
         guard !inCall else { return }
         if on {
+            send(["type": "relay-retry"])
             player.stop()
             if sleeping {
                 send(["type": "sleep", "on": false])
@@ -1284,7 +1284,7 @@ final class Wife: ObservableObject {
                 self.refresh()
                 self.note = problem ?? ""
                 if problem == nil {
-                    self.clearAvatar()
+                    self.selectAvatar("")
                     self.session?.hangUp()
                     self.connect()
                 }

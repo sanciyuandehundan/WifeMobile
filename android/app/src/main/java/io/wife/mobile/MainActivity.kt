@@ -248,31 +248,42 @@ private fun Root(screen: Screen, p: Palette, a: Actions) {
     }
 }
 
-private fun status(screen: Screen): String = when {
-    !screen.connected && screen.connecting -> "正在连她…"
-    !screen.connected -> "等电脑上的她回来"
-    screen.awake == false -> "她在休息"
-    screen.sleeping -> "哄睡中"
-    screen.typing.isNotEmpty() -> "她正在回复"
-    else -> "和她连着"
-}
-
 // ── talking with her ──
 
 @Composable
 private fun ChatPage(screen: Screen, p: Palette, a: Actions, settings: () -> Unit, look: (String) -> Unit) {
     val recorder = remember { Recorder() }
     var recording by remember { mutableStateOf(false) }
+    var listening by remember { mutableStateOf(false) }
+    if (listening) {
+        AlertDialog(onDismissRequest = { listening = false }, containerColor = p.surface,
+            title = { Text("耳机陪伴", color = p.text) },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("哄我睡", color = p.text, modifier = Modifier.weight(1f))
+                        Switch(screen.sleeping, { Wife.toggleSleep() },
+                            enabled = screen.sleeping || (screen.connected && screen.awake == true && screen.sleepAvailable))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("静音", color = p.text, modifier = Modifier.weight(1f))
+                        Switch(screen.muted, { Wife.mute() })
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { listening = false }) { Text("完成", color = p.accent) } })
+    }
     val playing by Player.playing.collectAsState()
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Avatar(screen.her, p, 44.dp)
+                Avatar(screen, p, 44.dp)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(screen.her, color = p.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Text(status(screen), color = p.muted, fontSize = 12.sp)
+                    Text(screen.connectionStatus, color = p.muted, fontSize = 12.sp)
                 }
+                Glyph("🎧", null, if (screen.sleeping) p.accent else p.muted) { listening = true }
                 Glyph("📞", p.soft, onClick = a.call)
                 Glyph("⚙", null, p.muted, onClick = settings)
             }
@@ -300,27 +311,22 @@ private fun ChatPage(screen: Screen, p: Palette, a: Actions, settings: () -> Uni
                          modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp))
                 }
             }
-            Bar(screen, p, a, recorder) { recording = it }
+            Bar(p, a, recorder) { recording = it }
         }
         if (recording) RecordingBadge(recorder, p, Modifier.align(Alignment.Center))
     }
 }
 
 @Composable
-private fun Bar(screen: Screen, p: Palette, a: Actions, recorder: Recorder, holding: (Boolean) -> Unit) {
+private fun Bar(p: Palette, a: Actions, recorder: Recorder, holding: (Boolean) -> Unit) {
     var speaking by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
     val send = { Wife.type(typed); typed = "" }
     val pill = RoundedCornerShape(26.dp)
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        Row(Modifier.fillMaxWidth().clip(pill).background(p.surface).border(1.dp, p.border, pill).padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            DockButton(if (speaking) "打字" else "说话", speaking, p, Modifier.weight(1f)) { speaking = !speaking }
-            DockButton(if (screen.sleeping) "停下哄睡" else "哄睡", screen.sleeping, p, Modifier.weight(1f), Wife::toggleSleep)
-            DockButton(if (screen.muted) "打开声音" else "静音", screen.muted, p, Modifier.weight(1f), Wife::mute)
-        }
         Row(Modifier.fillMaxWidth().clip(pill).background(p.surface).border(1.dp, p.border, pill).padding(5.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            DockButton(if (speaking) "打字" else "说话", speaking, p, Modifier.width(56.dp)) { speaking = !speaking }
             Box(Modifier.weight(1f)) {
                 if (speaking) {
                     HoldToTalk("按住 说话", p, recorder, permitted = a.microphone, sent = Wife::sendVoice, holding = holding)
@@ -501,7 +507,7 @@ private fun CallPage(screen: Screen, p: Palette) {
     val said = screen.typing.ifEmpty { screen.items.lastOrNull { !it.his }?.text ?: "" }
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(40.dp))
-        Avatar(screen.her, p, 112.dp)
+        Avatar(screen, p, 112.dp)
         Spacer(Modifier.height(14.dp))
         Text(screen.her, color = p.text, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Text(if (screen.awake == false) "接通了，但电脑上的她在休息" else "通话中 %d:%02d".format(seconds / 60, seconds % 60),
@@ -566,7 +572,13 @@ private fun SettingsPage(screen: Screen, p: Palette, a: Actions, open: (String) 
         Card(p) {
             Text("电脑", color = p.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Pair("配对的电脑", screen.computer.ifEmpty { "电脑" }, p)
-            Pair("现在", if (screen.connected) "连着" else "没连上", p)
+            Pair("现在", screen.connectionStatus, p)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("热点防电脑偷跑流量", color = p.text, modifier = Modifier.weight(1f))
+                Switch(screen.panProtected == true, Wife::setPanProtection,
+                    enabled = screen.connected && screen.panProtected != null)
+            }
+            Text("仅限蓝牙或 USB 个人热点，切换时请在电脑确认管理员提示。", color = p.muted, fontSize = 12.sp)
             TextButton(onClick = a.scan) { Text("重新配对", color = p.accent) }
         }
         Spacer(Modifier.height(12.dp))
@@ -635,7 +647,7 @@ private fun Pairing(screen: Screen, p: Palette, a: Actions) {
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(screen.her, p, 56.dp)
+            Avatar(screen, p, 56.dp)
             Spacer(Modifier.width(14.dp))
             Text(screen.her, color = p.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         }
@@ -655,9 +667,13 @@ private fun Pairing(screen: Screen, p: Palette, a: Actions) {
 // ── small pieces ──
 
 @Composable
-private fun Avatar(name: String, p: Palette, size: Dp) {
+private fun Avatar(screen: Screen, p: Palette, size: Dp) {
     Box(Modifier.size(size).clip(CircleShape).background(p.soft), contentAlignment = Alignment.Center) {
-        Text(name.take(1), color = p.accent, fontSize = (size.value * 0.42f).sp, fontWeight = FontWeight.Bold)
+        if (screen.avatar != null) {
+            Image(screen.avatar.asImageBitmap(), screen.her, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Text(screen.her.take(1), color = p.accent, fontSize = (size.value * 0.42f).sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 

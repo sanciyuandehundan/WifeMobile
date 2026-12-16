@@ -7,9 +7,9 @@ import threading
 import time
 
 import segno
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QFormLayout, QLineEdit, QSpinBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLineEdit, QSpinBox
 from PySide6.QtWidgets import QButtonGroup, QComboBox, QLabel, QPushButton, QRadioButton, QVBoxLayout, QWidget
 from wife_addon.style import AddonWindow, control_row, label, section, toggle_row
 
@@ -22,6 +22,16 @@ FIND = [("mail", "自己的邮箱暗号（推荐）", "iPhone 拨不通时只查
         ("ipv6", "IPv6 直连", "在家连上后自动记住公网地址。"),
         ("dht", "BT 无中心网络", "拨不通时向公共节点查加密地址，电脑也会帮其他人存查找信息。"),
         ("pair", "仅在家 / 手动更新", "外出地址保留到下次手动更新，换 IP 后不用重新配对。")]
+
+
+def avatar_jpeg(image: QImage) -> bytes:
+    if image.isNull():
+        return b""
+    square = image.scaled(160, 160, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    square.copy((square.width() - 160) // 2, (square.height() - 160) // 2, 160, 160).save(buffer, "JPEG", 90)
+    return bytes(buffer.data())
 
 
 def qr_pixmap(text: str, size: int = 280) -> QPixmap:
@@ -69,6 +79,13 @@ class Window(AddonWindow):
         rows.add_row(holder)
 
         self.devices = section("配对过的手机", self.body)
+        avatars = section("手机头像", self.body)
+        choose = QPushButton("选择图片")
+        choose.clicked.connect(lambda: self._choose_avatar())
+        avatars.add_row(control_row("当前角色", "电脑上的她没有提供头像时，手机显示这里选的图片。", choose))
+        clear = QPushButton("清除备用头像")
+        clear.clicked.connect(lambda: self._choose_avatar(clear=True))
+        avatars.add_row(control_row("恢复默认", "只清除当前角色的备用图片。", clear))
 
         guide = section("近处与远处怎么连接", self.body)
         guide.add_row(control_row("近处 · 在家或电脑旁", "同一 Wi-Fi 自动直连。USB 数据线无损、延迟最低。"
@@ -118,6 +135,7 @@ class Window(AddonWindow):
         self.add_button("关闭", self.close, primary=True)
         self._ticker = QTimer(self, interval=1000, timeout=self._tick)
         bridge.pan_changed.connect(self._show_pan)
+        bridge.pan_requested.connect(self._toggle_pan_guard)
         bridge.mail_note.connect(self.mail_status.setText)
         bridge.paired.connect(self._paired)
         bridge.changed.connect(self.refresh)
@@ -177,6 +195,24 @@ class Window(AddonWindow):
             self.refresh()
         else:
             self.status.setText("没能更改热点设置（可能取消了管理员确认），状态未改变。")
+
+    def _choose_avatar(self, *, clear=False):
+        her = self.bridge.her
+        role, name = self.bridge.run(lambda: (her.character or her.name, her.name))
+        if not role:
+            self.status.setText("请先在电脑上打开角色。")
+            return
+        jpeg = None
+        if not clear:
+            path, _ = QFileDialog.getOpenFileName(self, f"给{name}选手机头像", "", "图片 (*.jpg *.jpeg *.png *.webp)")
+            if not path:
+                return
+            jpeg = avatar_jpeg(QImage(path))
+            if not jpeg:
+                self.status.setText("这张图片打不开，请重新选择。")
+                return
+        self.bridge.run(her.set_avatar, role, jpeg)
+        self.status.setText(f"{name}的手机备用头像已" + ("清除" if clear else "更新"))
 
     def _endpoints(self):
         self.endpoint.blockSignals(True)

@@ -35,6 +35,7 @@ struct SettingsView: View {
             Heading("电脑连接")
             Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
             Row(label: "现在", value: wife.connectionStatus)
+            if let via = wife.connectionVia { Row(label: "连接方式", value: via) }
             Toggle("后台保持连接", isOn: $wife.stayConnected)
             Text("锁屏后也能及时收到消息，会多用一点电。关掉后，哄睡仍会继续。")
                 .font(.caption).foregroundStyle(P.muted)
@@ -90,7 +91,6 @@ struct SettingsView: View {
                         Toggle("她总是用语音回", isOn: $wife.voiceReplies)
                         Toggle("收到语音自动播放", isOn: $wife.autoPlayVoice)
                     }
-                    ListeningCards(relay: wife.computerAudio)
                     Card {
                         Heading("随身感知与回应")
                         sense("让她看看眼前的画面", "camera", $wife.cameraEnabled)
@@ -102,8 +102,9 @@ struct SettingsView: View {
                     }
                     connection
                     Card {
-                        Row(label: "热点防电脑偷跑流量", value: wife.pcBtPanProtected.map { $0 ? "已开启" : "未开启" } ?? "待电脑确认")
-                        Text("在电脑上开启后，蓝牙或 USB 个人热点只用来直连手机、传声音和消息，电脑不借手机流量上外网。不会暂停任何互动。普通 Wi-Fi 热点不在保护范围。")
+                        Toggle("热点防电脑偷跑流量", isOn: Binding(get: { wife.pcBtPanProtected == true }, set: wife.setPanProtection))
+                            .disabled(!wife.connected || wife.pcBtPanProtected == nil)
+                        Text(wife.pcBtPanProtected == nil ? "连接电脑的蓝牙或 USB 个人热点后可用。" : "切换时请在电脑确认管理员提示。开启后只直连手机传声音和消息，不借手机流量上外网。普通 Wi-Fi 热点不在保护范围。")
                             .font(.caption).foregroundStyle(P.muted)
                     }
                     AddressSettings()

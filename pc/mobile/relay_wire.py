@@ -304,6 +304,8 @@ class USB:
         buf_limit = 2 * MAX_MESSAGE if reliable else 8192
         transport = getattr(self.writer, "transport", None)
         if transport is not None and transport.get_write_buffer_size() > buf_limit:
+            if not reliable:
+                return True  # 丢弃过期实时帧，保留同线的聊天和控制消息。
             self.close()
             return False
         self.sent += 1
