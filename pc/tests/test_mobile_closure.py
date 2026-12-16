@@ -51,18 +51,18 @@ def test_bt_pan_ipv6_ra_guard_and_chinese_adapter_filter_and_auto_sync():
 
     # IPv4 虽开启 IgnoreDefaultRoutes，但 IPv6 RouterDiscovery 仍为 Enabled 时，必须判定为未受保护（防 RA 注入 ::/0）
     half_open = json.dumps([
-        {"index": 9, "alias": "蓝牙网络连接", "family": "IPv4", "ignore": "Enabled", "router_discovery": "Disabled", "state": "Connected"},
-        {"index": 9, "alias": "蓝牙网络连接", "family": "IPv6", "ignore": "Enabled", "router_discovery": "Enabled", "state": "Connected"},
+        {"index": 9, "metric": 9999, "defaults": 0, "alias": "蓝牙网络连接", "family": "IPv4", "ignore": "Enabled", "router_discovery": "Disabled", "state": "Connected"},
+        {"index": 9, "metric": 9999, "defaults": 0, "alias": "蓝牙网络连接", "family": "IPv6", "ignore": "Enabled", "router_discovery": "Enabled", "state": "Connected"},
     ])
-    assert bt_pan.parse_status(half_open) == bt_pan.PanStatus(True, False, True, 1)
+    assert bt_pan.parse_status(half_open) == bt_pan.PanStatus(True, False, True, 1, partial=True)
 
     state = {"ignore": "Disabled", "rd": "Enabled"}
 
     def runner(script: str) -> str:
         if "ConvertTo-Json" in script:
             return json.dumps([
-                {"index": 9, "alias": "蓝牙网络连接", "family": "IPv4", "ignore": state["ignore"], "router_discovery": "Disabled", "state": "Connected"},
-                {"index": 9, "alias": "蓝牙网络连接", "family": "IPv6", "ignore": state["ignore"], "router_discovery": state["rd"], "state": "Connected"},
+                {"index": 9, "metric": 9999, "defaults": 0, "alias": "蓝牙网络连接", "family": "IPv4", "ignore": state["ignore"], "router_discovery": "Disabled", "state": "Connected"},
+                {"index": 9, "metric": 9999, "defaults": 0, "alias": "蓝牙网络连接", "family": "IPv6", "ignore": state["ignore"], "router_discovery": state["rd"], "state": "Connected"},
             ])
         if "$mode = 'Enabled'" in script:
             state["ignore"], state["rd"] = "Enabled", "Disabled"

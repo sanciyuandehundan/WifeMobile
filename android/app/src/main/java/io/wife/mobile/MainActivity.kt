@@ -125,9 +125,12 @@ class MainActivity : ComponentActivity() {
 
     private val scan = registerForActivityResult(ScanContract()) { result ->
         val qr = result.contents ?: return@registerForActivityResult
-        Wife.note("正在和电脑配对…")
+        val address = qr.startsWith("wife://here?")
+        Wife.note(if (address) "正在更新地址…" else "正在和电脑配对…")
         Wife.scope.launch {
-            val problem = Wife.link.pair(qr, Build.MODEL)
+            val problem = if (address) {
+                if (Wife.link.applyHereURI(qr)) null else "地址暗号已过期或不属于这部手机"
+            } else Wife.link.pair(qr, Build.MODEL)
             Wife.refresh()
             Wife.note(problem ?: "")
             if (problem == null) {

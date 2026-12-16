@@ -1,4 +1,5 @@
 import SwiftUI
+import WifeLink
 
 /// 设置页与手机端声纹录入页（米白与暖可可卡片风格，就地展开录制声纹）。
 struct SettingsView: View {
@@ -31,17 +32,11 @@ struct SettingsView: View {
 
     private var connection: some View {
         Card {
-            Heading("电脑连接与省流量")
+            Heading("电脑连接")
             Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
             Row(label: "现在", value: wife.connectionStatus)
-            if let pan = wife.pcBtPanProtected {
-                Row(label: "电脑热点用量保护", value: pan ? "已开启" : "未开启")
-            }
             Toggle("后台保持连接", isOn: $wife.stayConnected)
             Text("锁屏后也能及时收到消息，会多用一点电。关掉后，哄睡仍会继续。")
-                .font(.caption).foregroundStyle(P.muted)
-            Toggle("蜂窝省流量保护", isOn: $wife.cellularDataGuard)
-            Text("使用蜂窝网络或低数据模式时，暂停定时分享画面。")
                 .font(.caption).foregroundStyle(P.muted)
             Divider()
             Row(label: "手机声纹", value: "\(wife.voiceprints) 段")
@@ -106,6 +101,19 @@ struct SettingsView: View {
                         sense("充电休息时安静不打扰", "device_state", $wife.deviceStateEnabled)
                     }
                     connection
+                    Card {
+                        Row(label: "热点防电脑偷跑流量", value: wife.pcBtPanProtected.map { $0 ? "已开启" : "未开启" } ?? "待电脑确认")
+                        Text("在电脑上开启后，蓝牙或 USB 个人热点只用来直连手机、传声音和消息，电脑不借手机流量上外网。不会暂停任何互动。普通 Wi-Fi 热点不在保护范围。")
+                            .font(.caption).foregroundStyle(P.muted)
+                    }
+                    AddressSettings()
+                    Card {
+                        Heading("近处与远处怎么连接")
+                        Text("近处 · 在家或电脑旁").bold()
+                        Text("① 同一 Wi-Fi 自动直连。\n② 插 USB 数据线，音频无损、延迟最低。\n③ 开个人热点让电脑用蓝牙或 USB 连接，建议先在电脑开启「防电脑通过手机热点偷跑流量」。")
+                        Text("远处 · 出门在外").bold()
+                        Text("直拨家里电脑的公网 IPv6 或映射的 IPv4。宽带重拨换了 IP，就用自己的邮箱找回一次，或把地址暗号、二维码发给自己，粘贴或扫码即连。确认后全程端到端直连，无第三方中转。")
+                    }
                     records
                 }
                 .font(.subheadline).foregroundStyle(P.text).tint(P.accent).padding(16)
@@ -124,6 +132,68 @@ struct SettingsView: View {
                 dismiss()
             }
         }
+    }
+}
+
+private struct AddressSettings: View {
+    @EnvironmentObject var wife: Wife
+    @State private var scanning = false
+    @State private var host = ""
+    @State private var port = "993"
+    @State private var user = ""
+    @State private var password = ""
+
+    private func load(_ config: MailConfig?) {
+        host = config?.host ?? ""
+        port = String(config?.port ?? 993)
+        user = config?.user ?? ""
+        password = config?.password ?? ""
+    }
+
+    private func serverField(_ value: Binding<String>) -> Binding<String> {
+        Binding(get: { value.wrappedValue }, set: { input in
+            if value.wrappedValue != input { password = "" }
+            value.wrappedValue = input
+        })
+    }
+
+    private var config: MailConfig? {
+        MailConfig(fields: ["host": host, "port": port, "user": user, "password": password])
+    }
+
+    var body: some View {
+        Card {
+            Heading("外出抗换 IP（自己的邮箱暗号）")
+            Text("先在电脑选「自己的邮箱暗号」。旧地址拨不通时，手机只读一次加密草稿。可由电脑同步配置，也可手填。")
+                .font(.caption).foregroundStyle(P.muted)
+            Group {
+                TextField("IMAP 主机", text: serverField($host)).keyboardType(.URL)
+                TextField("TLS 端口", text: serverField($port)).keyboardType(.numberPad)
+                TextField("邮箱地址", text: $user).keyboardType(.emailAddress)
+                SecureField("应用专用密码", text: $password)
+            }
+            .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+            HStack {
+                Button("保存到钥匙串") { if let config { wife.saveMail(config) } }.disabled(config == nil)
+                Spacer()
+                Button("清除本机配置", role: .destructive) { wife.saveMail(nil); load(nil) }
+            }
+            Button(wife.checkingMail ? "正在查找…" : "立即查一次新地址") {
+                if let config, config != wife.mailConfig { wife.saveMail(config) }
+                wife.checkMail()
+            }.disabled(config == nil || wife.checkingMail)
+            Divider()
+            Text("不用邮箱也可以。把电脑生成的加密暗号发给自己，已有配对会保留。").font(.caption).foregroundStyle(P.muted)
+            HStack {
+                Button("粘贴地址暗号") { wife.applyHereURI(UIPasteboard.general.string ?? "") }
+                Spacer()
+                Button("扫地址二维码") { scanning = true }
+            }
+            if !wife.addressNote.isEmpty { Text(wife.addressNote).font(.caption).foregroundStyle(P.muted) }
+        }
+        .onAppear { load(wife.mailConfig) }
+        .onChange(of: wife.mailConfig) { load($0) }
+        .sheet(isPresented: $scanning) { ScanSheet(addressOnly: true) { scanning = false } }
     }
 }
 

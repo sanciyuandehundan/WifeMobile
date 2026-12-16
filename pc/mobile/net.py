@@ -10,7 +10,7 @@ VIRTUAL = ipaddress.ip_network("198.18.0.0/15")       # 代理虚拟网卡（Mih
 BT_PAN_IPV4 = ipaddress.ip_network("172.20.10.0/28")  # iPhone 个人热点（蓝牙 PAN / USB）点对点内网段
 GLOBAL6 = ipaddress.ip_network("2000::/3")
 PORT = 18766
-_BT_HINTS = ("bluetooth", "bthpan", "personal area", "蓝牙", "个人区域网")
+_BT_HINTS = ("apple mobile device ethernet", "bluetooth", "bthpan", "personal area", "蓝牙", "个人区域网")
 
 
 def addr(host: str, port: int) -> str:

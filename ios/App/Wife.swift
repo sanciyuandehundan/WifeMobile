@@ -81,11 +81,9 @@ final class Wife: ObservableObject {
             updateSensors()
         }
     }
-    @Published var cellularDataGuard = UserDefaults.standard.object(forKey: "cellularDataGuard") as? Bool ?? true {
-        didSet {
-            UserDefaults.standard.set(cellularDataGuard, forKey: "cellularDataGuard")
-        }
-    }
+    @Published var mailConfig: MailConfig?
+    @Published var addressNote = ""
+    @Published var checkingMail = false
     @Published var cameraEnabled = UserDefaults.standard.bool(forKey: "cameraEnabled") {
         didSet {
             UserDefaults.standard.set(cameraEnabled, forKey: "cameraEnabled")
@@ -194,9 +192,9 @@ final class Wife: ObservableObject {
     private var ticker: DispatchSourceTimer?
     private let work = DispatchQueue(label: "wife", qos: .userInitiated)
     private let netQueue = DispatchQueue(label: "wife.netpath", qos: .utility)
+    private var mailAttempted = false
     private var netMonitor: NWPathMonitor?
     private var netSignature = ""
-    private var netMetered = false
     private var bgReconnectTask: UIBackgroundTaskIdentifier = .invalid
     private var front = false
     private var attempts = 0
@@ -238,6 +236,7 @@ final class Wife: ObservableObject {
     func refresh() {
         let saved = keep.load()
         paired = saved["key"] != nil
+        mailConfig = (saved["mail"] as? [String: Any]).flatMap { MailConfig(fields: $0) }
         computer = (saved["here"] as? [String: Any])?["name"] as? String ?? ""
         showRole(name: saved["her"] as? String ?? "", character: saved["character"] as? String ?? "")
         let id = saved["avatar_id"] as? String ?? ""
@@ -378,9 +377,8 @@ final class Wife: ObservableObject {
                     kind = "other"
                 }
                 let sig = "\(kind):\(path.status == .satisfied)"
-                let metered = path.usesInterfaceType(.cellular) || path.isExpensive || path.isConstrained
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleNetworkPath(signature: sig, satisfied: path.status == .satisfied, metered: metered)
+                    self?.handleNetworkPath(signature: sig, satisfied: path.status == .satisfied)
                 }
             }
             monitor.start(queue: netQueue)
@@ -392,8 +390,7 @@ final class Wife: ObservableObject {
         }
     }
 
-    private func handleNetworkPath(signature: String, satisfied: Bool, metered: Bool) {
-        netMetered = metered
+    private func handleNetworkPath(signature: String, satisfied: Bool) {
         let previous = netSignature
         netSignature = signature
         guard !previous.isEmpty, previous != signature, satisfied else { return }
@@ -418,11 +415,12 @@ final class Wife: ObservableObject {
         UIApplication.shared.endBackgroundTask(task)
     }
 
-    private func reconnectImmediately(reopenSockets: Bool, queryLan: Bool = false) {
+    private func reconnectImmediately(reopenSockets: Bool, queryLan: Bool = false, allowMail: Bool = true) {
         guard paired else { return }
         retry?.cancel()
         retry = nil
         attempts = 0
+        mailAttempted = !allowMail
         if !front && stayConnected {
             phoneAudio.stay(true)
             beginBackgroundReconnectTask()
@@ -487,8 +485,12 @@ final class Wife: ObservableObject {
         send(["type": "prefs", "voice_replies": voiceReplies, "device_state": deviceStateEnabled])
     }
 
+    private var needsMail: Bool {
+        mailConfig == nil && (keep.load()["mailCleared"] as? Bool) != true
+    }
+
     private func hello(_ app: String) -> [String: Any] {
-        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID,
+        ["type": "hello", "app": app, "need_mail": needsMail, "sleep": true, "avatar_id": avatarID,
          "voice_replies": voiceReplies, "device_state": deviceStateEnabled]
     }
 
@@ -513,6 +515,7 @@ final class Wife: ObservableObject {
         if connectionVia != via { connectionVia = via }
         if connected && note == "确认电脑上的 Wife 开着，再连一次。" { note = "" }
         if !connected {
+            pcBtPanProtected = nil
             sleepAvailable = false
             if enrollingBusy { enrollmentError("连接断了，请重新试一次") }
             typing = ""
@@ -545,13 +548,15 @@ final class Wife: ObservableObject {
         retry?.cancel()
         retry = nil
         connecting = true
+        let allowMail = !mailAttempted && !connected && mailConfig != nil
+        if allowMail { mailAttempted = true }
         let staying = !front && fetching == nil
         let app = front ? "open" : staying ? "standby" : "fetch"
         let relay = computerAudio
         if staying && stayConnected { beginBackgroundReconnectTask() }
         work.async {
             if self.link.socketsDead { self.link.reopen() }
-            let made = self.link.dial(ping: staying ? 45 : 5) { session in
+            let made = self.link.dial(ping: staying ? 45 : 5, allowMail: allowMail) { session in
                 session.onMessage = { [weak self, weak session] message in DispatchQueue.main.async {
                     guard let self else { return }
                     if let type = message["type"] as? String, type.hasPrefix("relay-"),
@@ -587,6 +592,7 @@ final class Wife: ObservableObject {
         sentItems.removeAll()
         note = ""
         attempts = 0
+        mailAttempted = false
         session.message(hello(app))
         let ticker = DispatchSource.makeTimerSource(queue: work)
         ticker.schedule(deadline: .now(), repeating: .milliseconds(100))
@@ -637,9 +643,7 @@ final class Wife: ObservableObject {
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             voiceprints = (message["voiceprint"] as? NSNumber)?.intValue ?? voiceprints
-            if let pan = message["bt_pan_protected"] as? Bool {
-                pcBtPanProtected = pan
-            }
+            pcBtPanProtected = message["bt_pan_protected"] as? Bool
             let gates = message["gates"] as? [String: Bool] ?? [:]
             if awake != true && inCall { clearCaption() }
             if gates != hostGates || awake != wasAwake {
@@ -759,6 +763,11 @@ final class Wife: ObservableObject {
             } else {
                 enrollmentError("电脑还没确认，麻烦再试一次")
             }
+        case "mail_cfg":
+            if let config = MailConfig(fields: message),
+               (message["force"] as? Bool) == true || needsMail {
+                saveMail(config)
+            }
         case "here":
             work.async { self.link.remember(message) }
         case "haptic":
@@ -874,10 +883,6 @@ final class Wife: ObservableObject {
     private func initSensors() {
         cameraSampler.onFrame = { [weak self] jpeg, trigger, facing, ts in
             guard let self, self.connected, self.cameraEnabled, self.hostAllows("camera") else { return }
-            // 开启省流量保护且处于蜂窝/低数据模式（且未插 USB 专线）时，跳过周期性画面抽帧，仅保留主动说话触发帧
-            if self.cellularDataGuard && self.netMetered && !self.usb.session && trigger == "periodic" {
-                return
-            }
             self.send(["type": "camera_frame", "ts": ts, "trigger": trigger, "facing": facing, "jpeg": Crypto.b64(jpeg)])
         }
         touchSensor.onTouch = { [weak self] gesture, intensity, durationMs in
@@ -1217,6 +1222,55 @@ final class Wife: ObservableObject {
     }
 
     // ── 配对 ──
+
+    func saveMail(_ config: MailConfig?) {
+        keep.update { saved in
+            saved["mail"] = config?.fields
+            saved["mailCleared"] = config == nil
+        }
+        refresh()
+        addressNote = mailConfig != config ? "钥匙串保存失败，请重试。" :
+            (config == nil ? "已清除本机配置，不再自动接收。" : "邮箱配置已存入本机钥匙串。")
+    }
+
+    func checkMail() {
+        guard !checkingMail else { return }
+        checkingMail = true
+        addressNote = "正在检查邮箱…"
+        let link = self.link
+        DispatchQueue.global(qos: .userInitiated).async {
+            let success: Bool
+            do {
+                try link.checkMail()
+                success = true
+            } catch {
+                success = false
+            }
+            DispatchQueue.main.async {
+                self.checkingMail = false
+                if success { self.addressUpdated() }
+                else { self.addressNote = "未找到可用暗号，请检查邮箱配置和电脑同步状态。" }
+            }
+        }
+    }
+
+    func applyHereURI(_ uri: String) {
+        guard paired else { note = "请先扫电脑上的配对码。"; return }
+        guard link.applyHereURI(uri) else {
+            addressNote = "暗号已过期、损坏或不属于这部手机。"
+            return
+        }
+        addressUpdated()
+    }
+
+    private func addressUpdated() {
+        addressNote = "地址已更新。"
+        if let session, !inCall, bedtime == nil {
+            session.hangUp()
+            closed(session)
+        }
+        if session == nil { reconnectImmediately(reopenSockets: true, allowMail: false) }
+    }
 
     func pair(_ qr: String) {
         setComputerAudio(false)

@@ -20,6 +20,71 @@ final class VectorsTests: XCTestCase {
 
     private func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
 
+    func testAddressBeacons() throws {
+        let key = hex("link", "key")
+        let dev = hex("beacon", "dev")
+        let mail = try XCTUnwrap(v["beacon"]?["mail"] as? String)
+        let uri = try XCTUnwrap(v["beacon"]?["uri"] as? String)
+        let here = try XCTUnwrap(MailBeacon.decodeMailBeacon(key: key, dev: dev, text: mail))
+        XCTAssertEqual(here["name"] as? String, "家")
+        let address = try XCTUnwrap(MailBeacon.decodeHereURI(key: key, dev: dev, uri: uri))
+        XCTAssertEqual(address["away"] as? [String], ["[2001:db8::1]:18766"])
+        let wrongContext = "wife://here?v=1&d=\(Crypto.b64(dev))&p=" + String(mail.split(separator: ":").last!)
+        XCTAssertNil(MailBeacon.decodeHereURI(key: key, dev: dev, uri: wrongContext))
+        XCTAssertNil(MailBeacon.decodeHereURI(key: key, dev: Data(repeating: 7, count: 8), uri: uri))
+        XCTAssertNil(MailBeacon.decodeMailBeacon(key: key, dev: dev, text: mail + "x"))
+        var extra = here
+        extra["nodes"] = ["private"]
+        let encoded = MailBeacon.encodeMailBeacon(key: key, dev: dev, here: extra)
+        let decoded = try XCTUnwrap(MailBeacon.decodeMailBeacon(key: key, dev: dev, text: encoded))
+        XCTAssertNil(decoded["nodes"])
+        let line = MailBeacon.encodeHereURI(key: key, dev: dev, here: decoded)
+        XCTAssertEqual(MailBeacon.decodeHereURI(key: key, dev: dev, uri: line)?["find"] as? String, "mail")
+    }
+
+    func testReadOnlyIMAP() throws {
+        let dev = hex("beacon", "dev")
+        let key = hex("link", "key")
+        let body = try XCTUnwrap(v["beacon"]?["mail"] as? String) + "\r\n"
+        let config = try XCTUnwrap(MailConfig(fields: ["host": "imap.invalid", "user": "a", "password": "b\"c"]))
+        XCTAssertNil(MailConfig(fields: ["host": "x", "user": "a\nb", "password": "c"]))
+        XCTAssertEqual(MailReader.drafts([]), "INBOX")
+        XCTAssertEqual(MailReader.drafts(["* LIST () \"/\" \"[Gmail]/Drafts\""]), "[Gmail]/Drafts")
+        let transcript = ["* OK ready", "A1 OK login", "* LIST (\\Drafts \\HasNoChildren) \"/\" \"My Drafts\"",
+                          "A2 OK list", "A3 OK examined", "* SEARCH 2 11 6", "A4 OK search",
+                          "* 11 FETCH (BODY[TEXT] {\(body.utf8.count)}", body + ")", "A5 OK fetch",
+                          "* BYE", "A6 OK logout", ""].joined(separator: "\r\n")
+        var bytes = Data(transcript.utf8)
+        var sent = [String]()
+        let reader = MailReader(send: { sent.append(String(decoding: $0, as: UTF8.self)) }, receive: {
+            let chunk = Data(bytes.prefix(7))
+            bytes.removeFirst(chunk.count)
+            return chunk
+        })
+        let here = try reader.fetch(config, dev: dev, key: key)
+        XCTAssertEqual(here["name"] as? String, "家")
+        XCTAssertEqual(sent, ["A1 LOGIN \"a\" \"b\\\"c\"\r\n", "A2 LIST \"\" \"*\"\r\n",
+                              "A3 EXAMINE \"My Drafts\"\r\n",
+                              "A4 SEARCH UNDELETED SUBJECT \"[WifeLink] \(Crypto.b64(dev))\"\r\n",
+                              "A5 FETCH 11 BODY[TEXT]\r\n", "A6 LOGOUT\r\n"])
+        let denied = MailReader(send: { _ in }, receive: { Data("* OK ready\r\nA1 NO denied\r\n".utf8) })
+        XCTAssertThrowsError(try denied.fetch(config, dev: dev, key: key))
+    }
+
+    func testMailboxFallbackAndMissingBeacon() throws {
+        let config = try XCTUnwrap(MailConfig(fields: ["host": "imap.invalid", "user": "a", "password": "test"]))
+        XCTAssertEqual(MailConfig(fields: config.fields), config)
+        XCTAssertNil(MailConfig(fields: ["host": "x", "port": 0, "user": "a", "password": "b"]))
+        let replies = ["* OK ready", "A1 OK", "* LIST (\\Noselect \\Drafts) \"/\" Drafts", "A2 OK",
+                       "A3 OK", "* SEARCH", "A4 OK", "A5 OK", ""].joined(separator: "\r\n")
+        var sent = [String]()
+        let reader = MailReader(send: { sent.append(String(decoding: $0, as: UTF8.self)) },
+                                receive: { Data(replies.utf8) })
+        XCTAssertThrowsError(try reader.fetch(config, dev: hex("beacon", "dev"), key: hex("link", "key")))
+        XCTAssertTrue(sent.contains("A3 EXAMINE \"INBOX\"\r\n"))
+        XCTAssertEqual(sent.last, "A5 LOGOUT\r\n")
+    }
+
     private let there = Endpoint(host: "127.0.0.1", port: 1)
 
     func testHkdf() {

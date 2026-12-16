@@ -40,6 +40,7 @@ class Phone:
     usb: USB | None = None
     session: Session | None = None
     bluetooth: BLE | None = None
+    supports_mail: bool = False
     app: str = "standby"                      # hello: open（前台）、standby（后台常驻）、fetch（iOS 唤醒拉取）
     talked: list = field(default_factory=list)
     sleep: bool = False
@@ -108,6 +109,7 @@ class Her:
         self.avatar_id = ""
         self.avatar: dict | None = None
         self._avatar_unavailable = False
+        self.store = store
         self.here, self.changed = here, changed
         self.phones: dict[bytes, Phone] = {}
         self.call: Call | None = None
@@ -286,6 +288,13 @@ class Her:
             phone.send(message)
 
     # ── 手机上行消息分发 ──
+    def sync_mail(self, phone: Phone | None = None) -> int:
+        if not self.store or self.store.find != "mail" or not (config := self.store.mail_config):
+            return 0
+        targets = [phone] if phone else self.phones.values()
+        return sum(bool(p.send({"type": "mail_cfg", **config, "force": phone is None}))
+                   for p in targets if p.connected and p.supports_mail and p.device.dev in self.store.devices)
+
     def _message(self, phone: Phone, message: dict, *, usb: bool = False, bluetooth: bool = False) -> None:
         kind = message.get("type")
         if bluetooth and kind in ("relay", "relay-record", "pace", "call"):
@@ -307,6 +316,11 @@ class Her:
         elif kind == "hello":
             if bluetooth and (phone.usb_connected or phone.wireless):
                 return
+            phone.supports_mail = isinstance(message.get("need_mail"), bool)
+            if message.get("need_mail") is True:
+                self.sync_mail(phone)
+            if self.here:
+                phone.send(self.here())
             phone.app = str(message.get("app") or "open")
             phone.sleep = bool(message.get("sleep"))
             phone.voice_replies = message.get("voice_replies") is True

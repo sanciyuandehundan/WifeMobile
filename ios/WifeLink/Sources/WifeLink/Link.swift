@@ -116,17 +116,47 @@ public final class Link {
         }
     }
 
-    public func remember(_ here: [String: Any]) {
+    @discardableResult
+    public func remember(_ here: [String: Any], beaconFor dev: Data? = nil) -> Bool {
         var here = here
+        var accepted = false
         keep.update { saved in
-            if let old = saved["here"] as? [String: Any], old["find"] as? String == "pair", here["type"] as? String != "paired" {
+            let old = saved["here"] as? [String: Any]
+            if let dev {
+                let previous = (saved["beaconTime"] as? NSNumber)?.int64Value ?? 0
+                guard saved["dev"] as? String == Crypto.b64(dev),
+                      let time = (here["t"] as? NSNumber)?.int64Value, time >= previous else { return }
+                saved["beaconTime"] = time
+            } else if let old, old["find"] as? String == "pair", here["find"] as? String == "pair",
+                      here["type"] as? String != "paired" {
                 here["away"] = old["away"] ?? []
             }
+            accepted = true
             saved["here"] = here
             for address in here["nodes"] as? [String] ?? [] { dht.add(address) }
             saved["nodes"] = dht.nodes.mapValues { Crypto.b64($0) }
         }
-        onHere(here)
+        if accepted { onHere(here) }
+        return accepted
+    }
+
+    public func applyHereURI(_ uri: String) -> Bool {
+        let saved = keep.load()
+        guard let key = (saved["key"] as? String).flatMap(Crypto.unb64),
+              let dev = (saved["dev"] as? String).flatMap(Crypto.unb64),
+              let here = MailBeacon.decodeHereURI(key: key, dev: dev, uri: uri) else { return false }
+        return remember(here, beaconFor: dev)
+    }
+
+    public func checkMail() throws {
+        let saved = keep.load()
+        guard let key = (saved["key"] as? String).flatMap(Crypto.unb64),
+              let dev = (saved["dev"] as? String).flatMap(Crypto.unb64),
+              let fields = saved["mail"] as? [String: Any], let config = MailConfig(fields: fields)
+        else { throw MailFailure.missing }
+        let found = try MailBeacon.fetchLatestBeacon(config: config, dev: dev, key: key)
+        guard let current = keep.load()["mail"] as? [String: Any], MailConfig(fields: current) == config,
+              remember(found, beaconFor: dev) else { throw MailFailure.invalidResponse }
     }
 
     // ── 配对 ──
@@ -179,8 +209,8 @@ public final class Link {
         addresses(here()["lan"]).forEach { sock.send(packet, to: $0) }
     }
 
-    /// 并发拨叫已知局域网（Wi-Fi / 蓝牙 PAN）与外网 IPv6 地址；若超时且开启了 DHT，则以 BEP 43 只读方式查一次最新地址重拨。
-    public func dial(ping: Int = 5, ready: (Session) -> Void) -> Session? {
+    /// 并发拨叫已知局域网（Wi-Fi / 蓝牙 PAN）与外网 IPv6 地址；超时后按设置查一次加密草稿或只读 DHT，再直拨。
+    public func dial(ping: Int = 5, allowMail: Bool = true, ready: (Session) -> Void) -> Session? {
         if socketsDead { reopen() }
         let saved = keep.load()
         guard let key = (saved["key"] as? String).flatMap(Crypto.unb64), let dev = (saved["dev"] as? String).flatMap(Crypto.unb64)
@@ -195,12 +225,20 @@ public final class Link {
             let sock = currentSockets()
             orderedTargets(here()).forEach { sock.send(packet, to: $0) }
         }
-        if reply == nil, here()["find"] as? String == "dht", let found = lookUp(key) {
-            remember(found)
+        if reply == nil {
+            switch here()["find"] as? String {
+            case "mail" where allowMail:
+                do { try checkMail() } catch { return nil }
+            case "dht":
+                guard let found = lookUp(key) else { return nil }
+                remember(found)
+            default:
+                return nil
+            }
             wait(waitingFor)
             reply = answer(waitingFor, times: 10, everyMs: 500) {
                 let sock = currentSockets()
-                orderedTargets(found).forEach { sock.send(packet, to: $0) }
+                orderedTargets(here()).forEach { sock.send(packet, to: $0) }
             }
         }
         guard let answered = reply as? ([String: Any], Endpoint),

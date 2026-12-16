@@ -1,7 +1,7 @@
 import SwiftUI
 import VisionKit
 
-/// The camera looking for the computer's one-time pairing code.
+/// 识别一次性配对码和已配对电脑的加密地址码。
 struct Scanner: UIViewControllerRepresentable {
     let found: (String) -> Void
 
@@ -26,7 +26,7 @@ struct Scanner: UIViewControllerRepresentable {
 
         func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
             for item in items {
-                if case .barcode(let code) = item, let text = code.payloadStringValue, text.hasPrefix("wife://pair"), !done {
+                if case .barcode(let code) = item, let text = code.payloadStringValue, (text.hasPrefix("wife://pair?") || text.hasPrefix("wife://here?")), !done {
                     done = true
                     found(text)
                 }

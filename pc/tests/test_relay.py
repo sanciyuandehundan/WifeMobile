@@ -427,10 +427,9 @@ def test_bt_pan_status_and_toggle_verification():
 
     def fake_runner(script: str) -> str:
         if "ConvertTo-Json" in script:
-            return ('[{"index":13,"alias":"BT","family":"IPv4","ignore":"' + state["ignore"]
-                    + '","state":"Connected"},'
-                    '{"index":13,"alias":"BT","family":"IPv6","ignore":"' + state["ignore"]
-                    + '","state":"Connected"}]')
+            return json.dumps([dict(index=13, alias="BT", family=family, ignore=state["ignore"],
+                                    router_discovery="Disabled", metric=9999, defaults=0, state="Connected")
+                               for family in ("IPv4", "IPv6")])
         if "$mode = 'Enabled'" in script:
             state["ignore"] = "Enabled"
         elif "$mode = 'Disabled'" in script:
@@ -543,7 +542,7 @@ def test_native_audio_ring_short_underrun_and_stereo(tmp_path):
         libs = []
     else:
         flags = ["-std=c11", "-I", source / "include", "-o", binary]
-        libs = ["-lm"]
+        libs = [] if sys.platform == "win32" else ["-lm"]
     subprocess.run([compiler, *flags, source / "AudioRing.c", test, *libs], cwd=tmp_path, check=True)
     subprocess.run([binary], check=True)
 

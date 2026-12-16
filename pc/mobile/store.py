@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .crypto import b64, unb64
 
-FIND = ("ipv6", "dht", "pair")
+FIND = ("mail", "ipv6", "dht", "pair")
 
 
 class _Blob(ctypes.Structure):
@@ -60,6 +60,15 @@ class Store:
     @property
     def find(self) -> str:
         return self.settings["find"]
+
+    @property
+    def mail_config(self) -> dict | None:
+        encrypted = self.settings.get("mail_dpapi")
+        return json.loads(_dpapi(unb64(encrypted), False)) if encrypted else None
+
+    def save_mail(self, config: dict, *, published=None, due=0.0) -> None:
+        self.set(mail_dpapi=b64(_dpapi(json.dumps(config).encode(), True)),
+                 mail_published=published, mail_due=due)
 
     def _load(self) -> None:
         try:

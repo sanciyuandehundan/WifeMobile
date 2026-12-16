@@ -14,6 +14,7 @@ from cryptography.exceptions import InvalidTag
 from . import bt_pan
 from .crypto import Seen, b64, day, dht_key, hk, link_key, open_sealed, seal, stamp, unb64, x25519_pair
 from .dht import BOOTSTRAP, Node
+from .mail_beacon import MailBeaconClient
 from .net import PORT, addr, global_ipv6, lan_ipv4
 from .session import Session, session_keys
 from .store import Device, Store
@@ -45,10 +46,15 @@ class _Port(asyncio.DatagramProtocol):
 class Link:
     def __init__(self, store: Store, *, port: int = PORT, on_session=lambda session, device: None,
                  on_ended=lambda session, device: None, on_paired=lambda device: None, on_show=lambda: None,
-                 on_here=lambda message: None, local: bool = False, bootstrap=BOOTSTRAP) -> None:
+                 on_here=lambda message: None, on_pan=None, on_mail=lambda note: None,
+                 local: bool = False, bootstrap=BOOTSTRAP) -> None:
         self.store, self.port = store, port
         self.on_session, self.on_ended, self.on_paired, self.on_show = on_session, on_ended, on_paired, on_show
-        self.on_here = on_here
+        self.on_here, self.on_pan, self.on_mail = on_here, on_pan, on_mail
+        self._mail_lock = asyncio.Lock()
+        self._mail_task = None
+        self._mail_last = store.settings.get("mail_published")
+        self._mail_due = store.settings.get("mail_due", 0.0)
         self.local, self.bootstrap = local, bootstrap
         self.sessions: dict[bytes, tuple[Session, Device]] = {}
         self.pairing: Pairing | None = None
@@ -84,6 +90,8 @@ class Link:
             session.hang_up()
         for task in self._tasks:
             task.cancel()
+        if self._mail_task:
+            self._mail_task.cancel()
         if self.dht:
             self.dht.save()
         for port in (self._v4, self._v6):
@@ -117,6 +125,8 @@ class Link:
     def here(self, *, nodes: bool = True) -> dict:
         guard_bt_pan = bool(self.store.settings.get("bt_pan_guard", True))
         away = [addr(ip, self.port) for ip in global_ipv6(exclude_bt_pan=guard_bt_pan)]
+        if mapped := self.store.settings.get("mapped_ipv4"):
+            away.append(mapped)
         if self.store.find == "dht" and self.dht and self.dht.external():
             away.append(addr(*self.dht.external()))
         here = {"type": "here", "name": self.name, "find": self.store.find,
@@ -128,8 +138,9 @@ class Link:
     async def _watch(self) -> None:
         """每 30 秒巡检地址变化、同步蓝牙热点防偷流设置，并在开启 DHT 时刷新地址记录。"""
         while True:
-            if "bt_pan_guard" in self.store.settings:
-                await asyncio.to_thread(bt_pan.sync_preference, self.store.settings.get("bt_pan_guard"))
+            if self.on_pan:
+                st = await asyncio.to_thread(bt_pan.sync_preference, self.store.settings.get("bt_pan_guard"))
+                self.on_pan(st.protected if st.available else None)
             await self._follow_find()
             here = self.here(nodes=False)
             changed = here != self._last_here
@@ -139,9 +150,44 @@ class Link:
                 for session, _device in self.sessions.values():
                     session.message(update)
                 self.on_here(update)
+            if self.store.find == "mail" and self.store.settings.get("mail_dpapi"):
+                if self._mail_task is None or self._mail_task.done():
+                    self._mail_task = asyncio.create_task(self.publish_mail())
             if self.dht and (changed or time.time() - self._published > 3600):
                 await self.publish()
             await asyncio.sleep(30)
+
+    async def publish_mail(self, config=None) -> bool:
+        async with self._mail_lock:
+            if self.store.find != "mail":
+                return False
+            here = self.here(nodes=False)
+            devices = list(self.store.devices.values())
+            signature = [here["away"], sorted(b64(d.dev) for d in devices)]
+            if config is None and (not devices or not here["away"] or
+                                   (signature == self._mail_last and time.time() < self._mail_due)):
+                return False
+            try:
+                current = config or self.store.mail_config
+                client = MailBeaconClient(**current)
+                folder = await asyncio.to_thread(client.publish, devices, here)
+                if self.store.find != "mail":
+                    return False
+                due = time.time() + 6 * 3600
+                self.store.save_mail(current, published=signature, due=due)
+            except Exception:
+                if config is None:
+                    self._mail_last, self._mail_due = signature, time.time() + 300
+                self.on_mail("邮箱同步失败，请核对 IMAP、网络和应用专用密码。")
+                return False
+            self._mail_last, self._mail_due = signature, due
+            note = "邮箱已验证。" if not devices else "已更新地址暗号。"
+            if not here["away"]:
+                note += "目前没有可外出直连的公网地址。"
+            if folder == "INBOX":
+                note += "找不到草稿箱，已回退到收件箱 INBOX。"
+            self.on_mail(note)
+            return True
 
     async def _follow_find(self) -> None:
         """开启 DHT 时作为完整对等节点加入并维护路由表；切回其他方式时立即停止（代码检查-1117）。"""

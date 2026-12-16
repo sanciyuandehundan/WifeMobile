@@ -3,6 +3,9 @@
 Regenerate after changing protocol.md: ``.venv\\Scripts\\python.exe -m tests.vectors``.
 """
 import json
+from unittest.mock import patch
+
+from mobile.mail_beacon import encode_here_uri, encode_mail_beacon
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -36,7 +39,13 @@ def vectors() -> dict:
     packets = []
     session = Session(lambda data, address: packets.append(data), sid, to_pc, to_phone, None)
     session.message({"type": "say", "text": "你好"})
+    dev = bytes(range(8))
+    here = {"name": "家", "find": "mail", "lan": [], "away": ["[2001:db8::1]:18766"], "t": 1700000000000}
+    with patch("mobile.crypto.os.urandom", side_effect=[bytes([5]) * 12, bytes([6]) * 12]):
+        beacon = {"dev": dev.hex(), "mail": encode_mail_beacon(link, dev, here),
+                  "uri": encode_here_uri(link, dev, here)}
     return {
+        "beacon": beacon,
         "hk": {"ikm": b"ikm".hex(), "info": b"info".hex(), "out": hk(b"ikm", b"info").hex()},
         "seal": {"key": bytes(range(32)).hex(), "nonce": bytes(12).hex(), "aad": b"WM1".hex(),
                  "json": '{"type":"where","t":1,"id":"x"}',

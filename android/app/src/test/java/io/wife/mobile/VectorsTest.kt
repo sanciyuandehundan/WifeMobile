@@ -2,6 +2,7 @@ package io.wife.mobile
 
 import io.wife.mobile.link.Bencode
 import io.wife.mobile.link.Session
+import io.wife.mobile.link.Link
 import io.wife.mobile.link.Crypto
 import io.wife.mobile.link.Dht
 import org.json.JSONObject
@@ -16,6 +17,18 @@ class VectorsTest {
     private val v = JSONObject(javaClass.classLoader!!.getResource("vectors.json")!!.readText())
     private fun JSONObject.hex(key: String) = getString(key).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun addressCode() {
+        val beacon = v.getJSONObject("beacon")
+        val saved = JSONObject().put("dev", Crypto.b64(beacon.hex("dev")))
+            .put("key", Crypto.b64(v.getJSONObject("link").hex("key")))
+        val uri = beacon.getString("uri")
+        assertEquals("家", Link.decodeHereURI(saved, uri)!!.getString("name"))
+        assertEquals(null, Link.decodeHereURI(saved, uri + "x"))
+        assertEquals(null, Link.decodeHereURI(saved, uri.substringBefore("&p=") + "&p=" +
+            beacon.getString("mail").substringAfterLast(":")))
+    }
 
     @Test
     fun hkdf() {

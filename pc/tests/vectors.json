@@ -1,4 +1,9 @@
 {
+ "beacon": {
+  "dev": "0001020304050607",
+  "mail": "WME1:AAECAwQFBgc:BQUFBQUFBQUFBQUF0SU-CjcqzD8ISm57H5v-0LPi466nvEzujE9vRtj1fWHgGgnAIGWEYSunAXkFkc_zmTIjpkO3KHox5k1yXepnvtcvUabjZ1OXQFV3T552-CyUYHi8HTBnkVLuRWsMSUqfY1JKUiWH",
+  "uri": "wife://here?v=1&d=AAECAwQFBgc&p=BgYGBgYGBgYGBgYG2jqyEScQscVForwCkAWxa7aKkze5OtGPRbyfDzCWxSg_cT4t-hWVOrcao_0YL3mV4s96h3xwaarsBCKhStXDs2VQ-pMfwnJcXuU9Q95Cv9hWVfJ4UZO0Xru4xiALnW0aC-3YZfE7"
+ },
  "hk": {
   "ikm": "696b6d",
   "info": "696e666f",

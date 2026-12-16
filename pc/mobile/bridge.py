@@ -10,7 +10,6 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from . import bt_pan
 from .her import Her
 from .link import Link
 from .store import Store
@@ -22,6 +21,8 @@ class Bridge(QObject):
     paired = Signal(str)
     changed = Signal()
     show = Signal()
+    mail_note = Signal(str)
+    pan_changed = Signal(object)
 
     def __init__(self, root: Path) -> None:
         super().__init__()
@@ -29,7 +30,8 @@ class Bridge(QObject):
         self.store = Store(root / "data")
         self.loop = asyncio.new_event_loop()
         self.link = Link(self.store, on_session=self._connected, on_ended=self._ended,
-                         on_paired=self._paired, on_show=self.show.emit, on_here=self._here_changed)
+                         on_paired=self._paired, on_show=self.show.emit, on_here=self._here_changed,
+                         on_pan=self.sync_pan_state, on_mail=self.mail_note.emit)
         self.her: Her | None = None
 
     def start(self) -> None:
@@ -49,16 +51,11 @@ class Bridge(QObject):
 
         threading.Thread(target=run, name="link", daemon=True).start()
         ready.result(10)
-        threading.Thread(target=self._init_pan_state, name="bt-pan-init", daemon=True).start()
-
-    def _init_pan_state(self) -> None:
-        st = bt_pan.sync_preference(self.store.settings.get("bt_pan_guard"))
-        if st.available:
-            self.sync_pan_state(st.protected)
 
     def sync_pan_state(self, protected: bool | None) -> None:
         def apply() -> None:
             if self.her is not None and self.her.bt_pan_protected != protected:
+                self.pan_changed.emit(protected)
                 self.her.bt_pan_protected = protected
                 self.her._tell_all(self.her._state())
         self.loop.call_soon_threadsafe(apply)

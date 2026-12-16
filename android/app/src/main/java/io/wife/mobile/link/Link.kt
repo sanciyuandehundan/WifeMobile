@@ -98,12 +98,20 @@ class Link(private val keep: Keep) {
         }
     }
 
-    /** The computer said where it is. Chosen "回家重新配对": its outside addresses stay those from pairing. */
-    fun remember(here: JSONObject) {
+    fun applyHereURI(uri: String): Boolean {
+        val saved = keep.load()
+        val found = decodeHereURI(saved, uri) ?: return false
+        if (found.getLong("t") < (saved.optJSONObject("here")?.optLong("t", 0L) ?: 0L)) return false
+        remember(found, manual = true)
+        return true
+    }
+
+    fun remember(here: JSONObject, manual: Boolean = false) {
         keep.update { saved ->
             val old = saved.optJSONObject("here")
-            if (old != null && old.optString("find") == "pair" && here.optString("type") != "paired") {
+            if (!manual && old != null && old.optString("find") == "pair" && here.optString("find") == "pair" && here.optString("type") != "paired") {
                 here.put("away", old.optJSONArray("away") ?: JSONArray())
+                here.put("t", old.optLong("t", 0L))
             }
             saved.put("here", here)
             here.optJSONArray("nodes")?.let { nodes ->
@@ -216,6 +224,16 @@ class Link(private val keep: Keep) {
     }
 
     companion object {
+        internal fun decodeHereURI(saved: JSONObject, uri: String): JSONObject? = runCatching {
+            val dev = saved.getString("dev")
+            val prefix = "wife://here?v=1&d=$dev&p="
+            require(uri.startsWith(prefix))
+            val payload = Crypto.unb64(uri.removePrefix(prefix))
+            require(prefix + Crypto.b64(payload) == uri)
+            Crypto.open(Crypto.unb64(saved.getString("key")), payload, "wife-here/1".toByteArray() + Crypto.unb64(dev))
+                ?.takeIf { it.has("t") && it.has("away") && it.has("lan") }
+        }.getOrNull()
+
         const val PORT = 18766
         private val BROADCAST = listOf(InetSocketAddress(InetAddress.getByName("255.255.255.255"), PORT))
     }

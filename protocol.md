@@ -46,21 +46,41 @@
 | 消息 | 方向 | 内容 |
 |---|---|---|
 | `where` | 手机→电脑 | 在家时问电脑在哪：App 打开、回到前台、连上 WiFi 时发到上次的局域网地址和广播 |
-| `here` | 电脑→手机 | `{"name","find","lan":[…],"away":[…],"nodes":[…]}`。`find` 是外出方式（`ipv6` / `dht` / `pair`）；`lan` 局域网地址；`away` 外出时拨的地址（IPv6 全球地址；选 `dht` 时还有 DHT 看到的公网 IPv4）；`nodes` 好用的 DHT 节点（只在 `dht` 时有） |
+| `here` | 电脑→手机 | `{"name","find","lan":[…],"away":[…],"nodes":[…]}`。`find` 是外出方式（`mail` / `ipv6` / `dht` / `pair`）；`lan` 局域网地址；`away` 外出时拨的地址（IPv6 全球地址、手填的公网 IPv4 映射；选 `dht` 时还有 DHT 看到的公网 IPv4）；`nodes` 好用的 DHT 节点（只在 `dht` 时有） |
 | `offer` | 手机→电脑 | `{"sid":b64(4 字节),"e":b64(手机临时 X25519 公钥),"ping":秒}`，`ping` 见“会话” |
 | `answer` | 电脑→手机 | `{"sid","re":offer 的 id,"e":b64(电脑临时公钥)}` |
 
 拨号：在家把 `offer` 发到局域网地址和广播，外出发到 `away` 的每个地址，每 500 ms 重发一次，最多 5 秒；谁先回 `answer` 就用谁。同一台手机拨来新的会话，电脑就关掉它的旧会话。
 
+## 近处直连与热点防电脑偷跑流量
+
+同一 Wi-Fi 自动直连，插 USB 数据线直连 iPhone 可传无损音频、延迟最低。使用个人热点时建议开启电脑的「防电脑通过手机热点偷跑流量」。Windows 只处理 BT PAN 和 USB 个人热点（`Apple Mobile Device Ethernet`），不改普通 Wi-Fi。IPv4 和 IPv6 都设置 `IgnoreDefaultRoutes Enabled`、`RouterDiscovery Disabled`、`InterfaceMetric 9999`，移除网卡上的 `0.0.0.0/0` 和 `::/0`，保留直连手机的路由。桥每 30 秒检查，具备管理员权限时按已保存偏好修复，切换后立即复查。会话 `state.bt_pan_protected` 由电脑报告，未知时省略。手机不按蜂窝或低数据模式停发画面。
+
 ## 外出时电脑地址变了
 
 | `find` | 怎么办 | 经过第三方 |
 |---|---|---|
-| `ipv6` | 地址在配对时、每次在家收到 `here`、会话中电脑地址变了时（会话消息 `here`）更新；外出期间变了就要等回家 | 不经过 |
+| `mail` | iPhone 旧地址拨不通时查一次自己的加密草稿，再直拨 | 邮箱仅保存密文和主题等元数据 |
+| `ipv6` | 地址在配对时、每次在家收到 `here`、会话中电脑地址变了时（会话消息 `here`）更新；外出时也可手动导入地址 | 不经过 |
 | `dht` | 同上；另外拨不通时去 BT 的 DHT 查一次电脑最新的 `here`，再拨 | 只在找不到时经过 DHT 节点 |
-| `pair` | 只用配对时记下的地址，什么都不自动更新；连不上就回家重新扫码 | 不经过 |
+| `pair` | 外出地址沿用配对或上次手动导入值，局域网地址继续更新 | 不经过 |
 
-三种都要家里电脑能被直接连到：IPv6 防火墙（光猫或路由器）放行 UDP 18766，或者公网 IPv4 加端口映射；电脑的 Windows 防火墙也要放行。
+四种外出直连都要家里电脑能被直接连到：IPv6 防火墙（光猫或路由器）放行 UDP 18766，或者公网 IPv4 加端口映射；电脑的 Windows 防火墙也要放行。
+
+### 自有邮箱草稿与加密地址暗号
+
+两种暗号都按每部手机自己的 `K` 和原始 8 字节 `dev` 生成，沿用上文的 `seal`、无填充 URL 安全 `b64`。明文 `here` 只含 `name`、`find`、`lan`、`away`、`t`（Unix 毫秒）。没有 `nodes`、`type`、`id` 或密钥。暗号可离线保存，不适用握手的五分钟窗口。三端固定向量见 `pc/tests/vectors.json` 的 `beacon`。
+
+- 邮箱用 `payload = seal(K, here, aad = b"wife-mail/1" || dev)`，主题 `[WifeLink] <b64(dev)>`，纯文本正文 `WME1:<b64(dev)>:<b64(payload)>`。
+- 手动更新用 `payload = seal(K, here, aad = b"wife-here/1" || dev)`，文本和二维码内容都是 `wife://here?v=1&d=<b64(dev)>&p=<b64(payload)>`。
+
+电脑选 `find="mail"` 后，首次发布、配对设备或公网 `away` 变化、每 6 小时心跳及手动测试时写入。平时不轮询邮箱，失败 5 分钟后重试。TLS IMAP 默认 993，用应用专用密码 `LOGIN`。`LIST` 优先找 `\Drafts` 标志，其次 `Drafts` 或 `[Gmail]/Drafts`，否则回退 `INBOX` 并提示。先查同主题旧 UID，再 `APPEND` 新的已读草稿。仅对主题完全相同且能验真的旧暗号标记 `\Deleted`，有 UIDPLUS 时 `UID EXPUNGE` 定向清理，否则交给服务器清理，不清空其他已删除邮件。不使用 SMTP 或推送。
+
+电脑配置以 DPAPI 密文落盘。iPhone 加密会话 `hello.need_mail` 表示是否请求首次配置。电脑只向声明该字段的在线配对设备发送 `{"type":"mail_cfg","host":…,"port":993,"user":…,"password":…,"force":false}`。手动同步时 `force=true`。iPhone 仅存入本机 Keychain，清除后不再自动请求。
+
+iPhone 本轮拨号 5 秒无应答且已配置邮箱时，执行 `LOGIN → LIST → EXAMINE → SEARCH UNDELETED SUBJECT → FETCH BODY[TEXT] → LOGOUT`，优先取最新有效暗号。按字节读 IMAP literal，校验设备、用途和认证标签后更新地址，立即重拨。重试不会持续访问邮箱。
+
+任一种寻址方式都可通过私密邮件、备忘录或私聊传给自己一行地址暗号或二维码。iPhone 粘贴或扫码，Android 扫码。无需重配，不覆盖 `K`。邮箱能看到登录来源与主题，正文不暴露设备名或 IP。确认新地址后，声音、消息和画面全程端到端直连，零第三方中转。
 
 ### `dht`：BT 的 DHT（BEP 5、42、43、44），只在找不到时用
 
@@ -170,6 +190,6 @@
 
 ### 无墙声场与流量
 
-- 播放端点用 WASAPI 回环镜像，固定 48 kHz 双声道。桥只按完整设备 ID 打开选定的回环，不使用电脑麦克风。`bt_pan` 表示本地蓝牙热点，向宿主申请时映射为 `network=bluetooth`。公网 IPv6 标记 `metered=true`，电脑与宿主均须允许。热点用量保护另由电脑管理。
+- 播放端点用 WASAPI 回环镜像，固定 48 kHz 双声道。桥只按完整设备 ID 打开选定的回环，不使用电脑麦克风。`bt_pan` 表示本地蓝牙或 USB 个人热点，向宿主申请时映射为 `network=bluetooth`。公网 IPv6 标记 `metered=true`，电脑与宿主均须允许。热点用量保护另由电脑管理。
 - 宿主与手机统一 `reverb=0.0`，桥不添加效果。真实拟音由宿主混入音频，不生成白噪声。常规立体声直接播放，手机不重复空间化。
 - 单声道如附有 `relay.script`，`stream_id` 指向音频流，`sample` 缺省为 0。剧本含 `rate/start/frames/voiceFrames/moveFrames/positions` 和可选 `contact`。`cup_ear` 或 `cupEar` 默认 `false`。启用时按距近耳的距离调节 460 Hz、1280 Hz 共鸣及 3100 Hz 以上柔化，14 ms 渐变，最后统一限幅。忽略 `roomMeters`、`reverb` 及拟音事件。没有剧本时不额外施加掌心滤波。

@@ -160,13 +160,18 @@ struct PairingView: View {
 /// The camera looking for the pairing code, or a note when this iPhone can't scan.
 struct ScanSheet: View {
     @EnvironmentObject var wife: Wife
+    var addressOnly = false
     let done: () -> Void
 
     var body: some View {
         if DataScannerViewController.isSupported {
             Scanner { qr in
                 done()
-                wife.pair(qr)
+                if addressOnly || qr.hasPrefix("wife://here?") {
+                    wife.applyHereURI(qr)
+                } else {
+                    wife.pair(qr)
+                }
             }
             .ignoresSafeArea()
         } else {
