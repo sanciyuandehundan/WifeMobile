@@ -294,7 +294,7 @@ object Wife {
                                               screen.value.sleeping || screen.value.muted)
         else if (front && voice != null && !screen.value.call && !screen.value.sleeping && !screen.value.muted &&
                  (screen.value.voiceReplies || System.currentTimeMillis() - lastVoiceSent < 120_000)) {
-            Player.play(id, voice, 48000)                             // he spoke to her, or wants her voice: it plays
+            Player.play(id, voice, 48000, 2)                             // he spoke to her, or wants her voice: it plays
         }
     }
 
@@ -372,7 +372,7 @@ object Wife {
     fun play(item: Item) {
         if (Player.playing.value == item.id) return Player.stop()
         if (screen.value.sleeping || screen.value.muted) return
-        chat.voice(item.id)?.let { Player.play(item.id, it, if (item.his) 16000 else 48000) }
+        chat.voice(item.id)?.let { Player.play(item.id, it, if (item.his) 16000 else 48000, if (item.his) 1 else 2) }
     }
 
     fun mute() {

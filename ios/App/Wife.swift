@@ -842,7 +842,7 @@ final class Wife: ObservableObject {
         while !autoVoiceQueue.isEmpty && player.playing == nil && !computerAudio.hasLiveVoice {
             let (id, stream) = autoVoiceQueue.removeFirst()
             if let stream, computerAudio.relayedVoice(stream) { continue }
-            if let voice = chat.voice(id) { player.play(id, voice, rate: 48000, mix: computerAudio.messageMix) }
+            if let voice = chat.voice(id) { player.play(id, voice, rate: 48000, channels: 2, mix: computerAudio.messageMix) }
         }
     }
 
@@ -1030,7 +1030,7 @@ final class Wife: ObservableObject {
         }
         guard !sleeping, !muted else { return }
         if let recording = (store ?? chat).voice(item.id) {
-            player.play(item.id, recording, rate: item.his ? 16000 : 48000, mix: computerAudio.messageMix)
+            player.play(item.id, recording, rate: item.his ? 16000 : 48000, channels: item.his ? 1 : 2, mix: computerAudio.messageMix)
         }
     }
 

@@ -1112,13 +1112,22 @@ class Her:
         if rate == entry.rate and channels == entry.channels:
             entry.pcm += pcm
             return
+        if entry.channels == 1 and channels == 2:
+            prev = np.frombuffer(bytes(entry.pcm), dtype=np.int16)
+            entry.pcm = bytearray(np.repeat(prev, 2).tobytes())
+            entry.channels = 2
         samples = np.frombuffer(bytes(pcm), dtype=np.int16)
-        if channels > 1:
-            samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1).astype(np.int16)
-        if rate != entry.rate:
-            samples = soxr.resample(samples, rate, entry.rate).astype(np.int16)
-        if entry.channels > 1:
-            samples = np.repeat(samples, entry.channels)
+        if channels == 2 and entry.channels == 2:
+            samples = samples[:len(samples) // 2 * 2].reshape(-1, 2)
+            if rate != entry.rate:
+                samples = soxr.resample(samples, rate, entry.rate).astype(np.int16)
+        else:
+            if channels > 1:
+                samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1).astype(np.int16)
+            if rate != entry.rate:
+                samples = soxr.resample(samples, rate, entry.rate).astype(np.int16)
+            if entry.channels > 1:
+                samples = np.repeat(samples, entry.channels)
         entry.pcm += samples.tobytes()
 
     def _finish_turn_voice(self, turn, from_timer: bool = False) -> None:

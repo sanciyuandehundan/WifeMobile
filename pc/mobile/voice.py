@@ -56,20 +56,31 @@ def her_recording(audio: bytes) -> tuple[str, int]:
 
 
 def encode_her(samples: np.ndarray, rate: int, channels: int = 1) -> tuple[str, int]:
-    if channels > 1:
-        samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1).astype(np.int16)
-    samples = soxr.resample(samples, rate, RATE).astype(np.int16)
+    pcm = np.asarray(samples, dtype=np.int16)
+    if channels == 2:
+        pcm = pcm.reshape(-1)[:pcm.size // 2 * 2].reshape(-1, 2)
+        if len(pcm) and rate != RATE:
+            pcm = soxr.resample(pcm, rate, RATE).astype(np.int16)
+    else:
+        if channels > 1:
+            mono = pcm.reshape(-1)[:pcm.size // channels * channels].reshape(-1, channels).mean(axis=1).astype(np.int16)
+        else:
+            mono = pcm.reshape(-1)
+        if len(mono) and rate != RATE:
+            mono = soxr.resample(mono, rate, RATE).astype(np.int16)
+        pcm = np.repeat(mono[:, None], 2, axis=1)
     encoder = av.CodecContext.create("libopus", "w")
-    encoder.sample_rate, encoder.layout, encoder.format, encoder.bit_rate = RATE, "mono", "s16", 32000
+    encoder.sample_rate, encoder.layout, encoder.format, encoder.bit_rate = RATE, "stereo", "s16", 64000
     frames = []
-    for at in range(0, len(samples), FRAME):
-        chunk = np.zeros(FRAME, dtype=np.int16)
-        chunk[:len(samples[at:at + FRAME])] = samples[at:at + FRAME]
-        frame = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="s16", layout="mono")
+    for at in range(0, len(pcm), FRAME):
+        chunk = np.zeros((FRAME, 2), dtype=np.int16)
+        piece = pcm[at:at + FRAME]
+        chunk[:len(piece)] = piece
+        frame = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="s16", layout="stereo")
         frame.sample_rate, frame.pts = RATE, at
         frames += [bytes(packet) for packet in encoder.encode(frame)]
     frames += [bytes(packet) for packet in encoder.encode(None)]
-    return pack(frames), len(samples) * 1000 // RATE
+    return pack(frames), len(pcm) * 1000 // RATE
 
 
 class MicIn:

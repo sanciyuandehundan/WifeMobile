@@ -212,18 +212,19 @@ enum Recording {
         return frames
     }
 
-    static func decode(_ data: Data, rate: Int32) -> [Int16] {
+    static func decode(_ data: Data, rate: Int32, channels: Int32 = 1) -> [Int16] {
+        let ch = channels == 2 ? 2 : 1
         var error: Int32 = 0
-        let decoder = opus_decoder_create(rate, 1, &error)!
+        guard let decoder = opus_decoder_create(rate, Int32(ch), &error), error == 0 else { return [] }
         defer { opus_decoder_destroy(decoder) }
-        var samples: [Int16] = [], out = [Int16](repeating: 0, count: 5760)
+        var samples: [Int16] = [], out = [Int16](repeating: 0, count: 5760 * ch)
         for frame in unpack(data) {
             let n = frame.withUnsafeBytes { bytes in
                 out.withUnsafeMutableBufferPointer {
                     opus_decode(decoder, bytes.bindMemory(to: UInt8.self).baseAddress, Int32(frame.count), $0.baseAddress!, 5760, 0)
                 }
             }
-            if n > 0 { samples += out[0..<Int(n)] }
+            if n > 0 { samples += out[0..<(Int(n) * ch)] }
         }
         return samples
     }

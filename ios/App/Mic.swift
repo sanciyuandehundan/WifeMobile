@@ -135,7 +135,7 @@ final class Recorder: ObservableObject {
     }
 }
 
-/// 语音消息播放器（他的录音 16 kHz，她的语音 48 kHz）。
+/// 语音消息播放器（他的录音 16 kHz 单声道，她的语音 48 kHz 双耳立体声）。
 final class Player: ObservableObject {
     @Published private(set) var playing: String?
     var finished: () -> Void = {}
@@ -143,18 +143,31 @@ final class Player: ObservableObject {
     private var player: AVAudioPlayerNode?
     private var ownsSession = false
 
-    func play(_ id: String, _ recording: Data, rate: Int32, mix: AVAudioMixerNode?) {
+    func play(_ id: String, _ recording: Data, rate: Int32, channels: Int32 = 1, mix: AVAudioMixerNode?) {
         stop()
-        let samples = Recording.decode(recording, rate: rate)
-        let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
-        guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(samples.count)), let out = buffer.floatChannelData?[0] else { return }
+        let ch = channels == 2 ? 2 : 1
+        let samples = Recording.decode(recording, rate: rate, channels: Int32(ch))
+        let frameCount = samples.count / ch
+        guard frameCount > 0,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: AVAudioChannelCount(ch)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channelData = buffer.floatChannelData else { return }
         ownsSession = mix == nil
         if ownsSession {
             do { try audio.claim(.message) } catch { return }
         }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        for i in samples.indices { out[i] = Float(samples[i]) / 32768 }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        if ch == 2 {
+            let left = channelData[0]
+            let right = channelData[1]
+            for i in 0..<frameCount {
+                left[i] = Float(samples[i * 2]) / 32768
+                right[i] = Float(samples[i * 2 + 1]) / 32768
+            }
+        } else {
+            let out = channelData[0]
+            for i in 0..<frameCount { out[i] = Float(samples[i]) / 32768 }
+        }
         let player = AVAudioPlayerNode()
         audio.engine.attach(player)
         audio.engine.connect(player, to: mix ?? audio.engine.mainMixerNode, format: format)

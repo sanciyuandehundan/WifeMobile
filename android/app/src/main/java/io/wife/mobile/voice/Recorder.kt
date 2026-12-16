@@ -90,26 +90,33 @@ class Recorder {
     }
 }
 
-/** Plays one voice message at a time: his recorded at 16 kHz, hers at 48 kHz. */
+/** Plays one voice message at a time: his recorded at 16 kHz mono, hers at 48 kHz stereo. */
 object Player {
     val playing = MutableStateFlow<String?>(null)
     @Volatile private var track: AudioTrack? = null
 
-    fun play(id: String, recording: ByteArray, rate: Int) {
+    fun play(id: String, recording: ByteArray, rate: Int, channels: Int = 1) {
         stop()
         playing.value = id
         thread(name = "player", isDaemon = true) {
-            val decoder = Opus.decoder(rate)
-            val samples = Recording.unpack(recording).map { Opus.decode(decoder, it, rate / 50) }
+            val ch = if (channels == 2) 2 else 1
+            val decoder = Opus.decoder(rate, ch)
+            val maxFrame = rate * 120 / 1000
+            val samples = Recording.unpack(recording).map { Opus.decode(decoder, it, maxFrame, ch) }
             Opus.free(decoder, false)
             val pcm = ShortArray(samples.sumOf { it.size }).also { out ->
                 var at = 0
                 for (part in samples) { part.copyInto(out, at); at += part.size }
             }
+            if (pcm.isEmpty()) {
+                if (playing.value == id) playing.value = null
+                return@thread
+            }
+            val channelMask = if (ch == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val track = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(channelMask)
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(maxOf(pcm.size * 2, 4096))
                 .setTransferMode(AudioTrack.MODE_STATIC)
@@ -118,7 +125,7 @@ object Player {
             this.track = track
             if (playing.value != id) return@thread track.release()
             track.play()
-            Thread.sleep(pcm.size * 1000L / rate + 200)
+            Thread.sleep(pcm.size * 1000L / (rate * ch) + 200)
             if (this.track === track) {
                 this.track = null
                 playing.value = null
