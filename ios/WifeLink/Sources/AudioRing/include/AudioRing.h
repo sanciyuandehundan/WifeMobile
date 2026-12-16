@@ -15,3 +15,6 @@ uint32_t ring_buffered(AudioRing *ring);
 uint32_t ring_underruns(AudioRing *ring);
 uint32_t ring_dropped(AudioRing *ring);
 void relay_limit(float *left, float *right, uint32_t frames, float *gain, float release);
+
+typedef struct { float z[3][2], mix; } PalmFilter;
+void relay_cup_ear(PalmFilter *filter, float *mono, uint32_t frames, float strength);

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import logging
 import sys
 import threading
 import winreg
@@ -16,7 +15,6 @@ from .her import Her
 from .link import Link
 from .store import Store
 
-logger = logging.getLogger("mobile.bridge")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -28,7 +26,6 @@ class Bridge(QObject):
     def __init__(self, root: Path) -> None:
         super().__init__()
         self.root = root
-        self.binding = root / "wife-binding.json"
         self.store = Store(root / "data")
         self.loop = asyncio.new_event_loop()
         self.link = Link(self.store, on_session=self._connected, on_ended=self._ended,
@@ -52,8 +49,6 @@ class Bridge(QObject):
 
         threading.Thread(target=run, name="link", daemon=True).start()
         ready.result(10)
-        if not self.binding.is_file():
-            threading.Thread(target=self._bind, daemon=True).start()
         threading.Thread(target=self._init_pan_state, name="bt-pan-init", daemon=True).start()
 
     def _init_pan_state(self) -> None:
@@ -68,18 +63,8 @@ class Bridge(QObject):
                 self.her._tell_all(self.her._state())
         self.loop.call_soon_threadsafe(apply)
 
-    def _bind(self) -> None:
-        wife = self.root.parent.parent / "WifeBody"
-        if (wife / "wife_manager.py").is_file():
-            from wife_addon.binding import bind
-            try:
-                bind(wife, self.root / "wife-addon.json")
-                logger.info("已和 Wife 绑定")
-            except Exception:
-                logger.exception("和 Wife 绑定失败")
-
     async def _her(self) -> None:
-        self.her = Her(self.binding, self.root / "data" / "chat", list(self.store.devices.values()), store=self.store,
+        self.her = Her(self.root / "data" / "chat", list(self.store.devices.values()), store=self.store,
                        here=self.link.here, changed=self.changed.emit)
         self.her.start()
 

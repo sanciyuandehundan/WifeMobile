@@ -159,7 +159,8 @@ async def test_usb_wins_and_switch_clears_old_stream_before_releasing_desktop(mo
     await relay._switch(wifi)
     assert relay._choose(now) is usb
     relay.audio_start({"stream_id": 21, "kind": "relay", "channels": 1, "sample_rate": 48000})
-    relay.script({"stream_id": 21, "sample": 0, "positions": [[1, 0, 0]]})
+    relay.script({"stream_id": 21, "cup_ear": True, "positions": [[0.11, 0, 0]]})
+    assert sent[-1][-2] == 0 and json.loads(sent[-1][-1])["cup_ear"] is True
     relay.audio_chunk(21, np.full(480, 2311, dtype="<i2").tobytes())
     await relay._switch(usb)
     assert actions[2:5] == [("stop",), ("lease", str(wifi.route), False), ("lease", str(usb.route), True)]
@@ -172,24 +173,29 @@ async def test_usb_wins_and_switch_clears_old_stream_before_releasing_desktop(mo
     await relay._switch(None)
 
 
-@pytest.mark.asyncio
-async def test_capture_command_uses_fixed_endpoint_and_no_binary_has_clear_failure(monkeypatch, tmp_path):
-    helper = tmp_path / "capture.exe"
-    with pytest.raises(OSError, match="缺少"):
-        await relay_capture.capture("fixed", helper=helper)
-    helper.touch()
-    args = []
+def test_capture_only_mirrors_the_selected_output():
+    from io import BytesIO
+    from contextlib import nullcontext
 
-    async def make(*argv, **kwargs):
-        args.append(argv)
-        error = asyncio.StreamReader()
-        error.feed_data(b'{"event":"capture_ready","sample_rate":48000,"channels":2}\n')
-        return SimpleNamespace(stderr=error)
+    samples = np.tile([1.1, -1.1], (480, 1))
+    blocks = iter([samples])
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", make)
-    await relay_capture.capture("fixed", helper=helper)
-    await relay_capture.capture("unused", helper=helper, exclude_pid=42)
-    assert [a[1:3] for a in args] == [("--endpoint", "fixed"), ("--exclude-stereo", "42")]
+    def record(numframes):
+        assert numframes == 480
+        return next(blocks)
+
+    def recorder(samplerate, channels, blocksize):
+        assert (samplerate, channels, blocksize) == (48000, 2, 480)
+        return nullcontext(SimpleNamespace(record=record))
+
+    devices = [SimpleNamespace(id="fixed", isloopback=False), SimpleNamespace(id="other", isloopback=True)]
+    output = BytesIO()
+    with pytest.raises(OSError, match="播放设备"):
+        relay_capture._mirror(devices, "fixed", output)
+    devices.append(SimpleNamespace(id="fixed", isloopback=True, recorder=recorder))
+    with pytest.raises(StopIteration):
+        relay_capture._mirror(devices, "fixed", output)
+    assert output.getvalue() == b"OK" + b"\xff\x7f\x00\x80" * 480
 
 
 def test_public_wireless_requires_explicit_permission():
@@ -533,7 +539,7 @@ def test_native_audio_ring_short_underrun_and_stereo(tmp_path):
     test = root / "Tests" / "NativeAudioRing" / "AudioRingTests.c"
     binary = tmp_path / ("ring.exe" if sys.platform == "win32" else "ring")
     if Path(compiler).stem.lower() == "cl":
-        flags = ["/nologo", "/std:c11", "/experimental:c11atomics", "/I", source / "include", f"/Fe:{binary}"]
+        flags = ["/nologo", "/utf-8", "/std:c11", "/experimental:c11atomics", "/I", source / "include", f"/Fe:{binary}"]
         libs = []
     else:
         flags = ["-std=c11", "-I", source / "include", "-o", binary]
@@ -577,7 +583,7 @@ async def test_ble_messages_are_bounded_and_reassembled_in_both_directions():
 async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio_link(tmp_path, monkeypatch):
     device = Device(b"device05", "phone", bytes(range(32)), 0)
     store = SimpleNamespace(devices={device.dev: device}, settings={})
-    her = Her(tmp_path / "binding.json", tmp_path / "chat", [device], store=store, here=lambda: {"type": "here"})
+    her = Her(tmp_path / "chat", [device], store=store, here=lambda: {"type": "here"})
     conn = FakeBLEConnection(device, max_ctrl_size=180, messages=True)
     relay = her.relay
 
@@ -620,7 +626,6 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
     relay.open_capture = capture
     her.client = Addon()
     await her._sync_health({"name": "新角色", "avatar_id": "image"}, her._state())
-    her.card = {"type": "card", "system": "大" * 8000}
     pending = {"type": "her", "id": "saved", "t": 1, "text": "留给你的话"}
     her._keep(pending, list(her.phones.values()))
     phone = her.phones[device.dev]
@@ -643,7 +648,6 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
                                               "awake": True, "away": False, "voiceprint": 0, "sleep": False,
                                               "gates": dict(Her._DEFAULT_DENY_GATES)}
         assert {"type": "avatar", "id": "image", "jpeg": "-_8"} in conn.received_messages
-        assert her.card in conn.received_messages
 
         conn.phone_message({"type": "got", "ids": [pending["id"]]}, 2)
         conn.phone_message({"type": "say", "id": "say", "t": 2, "text": "我到家了"}, 3)
@@ -658,8 +662,9 @@ async def test_ble_chat_without_playback_endpoint_and_then_reuses_the_same_audio
         await conn.until(lambda: any(t == CONTROL and json.loads(p)["action"] == "active" for t, _, _, _, p in conn.received_ctrl))
         check_rows([("phone", "蓝牙连着，蓝牙音频中转中")])
         capture_stream.feed_data(bytes(relay_capture.BYTES))
+        before = len(conn.received_messages)
         conn.phone_message({"type": "hello", "app": "open", "avatar_id": "image"}, 4)
-        await conn.until(lambda: bool(conn.received_audio) and conn.received_messages.count(her.card) == 2)
+        await conn.until(lambda: bool(conn.received_audio) and any(m["type"] == "state" for m in conn.received_messages[before:]))
         assert conn.received_audio[0][0] == PC_MEDIA
         assert sum(m["type"] == "avatar" for m in conn.received_messages) == 1
         assert connected == [device]

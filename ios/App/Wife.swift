@@ -6,10 +6,14 @@ import UIKit
 import UserNotifications
 import WifeLink
 
-/// iPhone 应用全局状态：与电脑的链路（严格遵循优先级 USB > Wi-Fi/蓝牙PAN > BLE）、外网 4G/5G 切网即时自动重连、后台保活与离席唤醒。
+/// iPhone 应用全局状态：与电脑的链路（严格遵循优先级 USB > Wi-Fi/蓝牙PAN > BLE）、外网 蜂窝 切网即时自动重连、后台保活与离席唤醒。
 final class Wife: ObservableObject {
     static let shared = Wife()
     static let fetchTask = "io.wife.mobile.fetch"
+
+    @Published var appearance = AppearanceMode(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "") ?? .system {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "appearance") }
+    }
 
     @Published var paired = false
     @Published var computer = ""
@@ -40,13 +44,27 @@ final class Wife: ObservableObject {
     }
     @Published var items: [Item] = []
     @Published var typing = ""
+    @Published private(set) var caption = ""
+    @Published private(set) var speaking = false
+    private var captionTurn: Int64?
+    private var captionEnded = false
+    private var captionExpiry: DispatchWorkItem?
+
+    var presence: String {
+        if !connected { return connecting ? "在找电脑上的她…" : "等她回来" }
+        if awake == false { return "电脑上的她在休息" }
+        if speaking || !typing.isEmpty { return "正在说话…" }
+        if sleeping || computerAudio.settling { return "在哄你睡" }
+        return awake == true ? "在陪着你" : "等她醒来"
+    }
+
     @Published var inCall = false
     @Published var near = true
     @Published var speaker = true { didSet { voice?.speaker = speaker } }
     @Published var voiceReplies = UserDefaults.standard.bool(forKey: "voiceReplies") {
         didSet {
             UserDefaults.standard.set(voiceReplies, forKey: "voiceReplies")
-            send(["type": "prefs", "voice_replies": voiceReplies])
+            sendPreferences()
         }
     }
     @Published var autoPlayVoice = UserDefaults.standard.object(forKey: "autoPlayVoice") as? Bool ?? true {
@@ -74,10 +92,11 @@ final class Wife: ObservableObject {
             updateSensors()
         }
     }
-    @Published var hapticsEnabled = UserDefaults.standard.object(forKey: "hapticsEnabled") as? Bool ?? true {
+    @Published var hapticsEnabled = UserDefaults.standard.bool(forKey: "hapticsEnabled") {
         didSet {
             UserDefaults.standard.set(hapticsEnabled, forKey: "hapticsEnabled")
             if !hapticsEnabled { hapticEngine.stop() }
+            updateSensors()
         }
     }
     @Published var heartRateEnabled = UserDefaults.standard.bool(forKey: "heartRateEnabled") {
@@ -98,9 +117,10 @@ final class Wife: ObservableObject {
             updateSensors()
         }
     }
-    @Published var deviceStateEnabled = UserDefaults.standard.object(forKey: "deviceStateEnabled") as? Bool ?? true {
+    @Published var deviceStateEnabled = UserDefaults.standard.bool(forKey: "deviceStateEnabled") {
         didSet {
             UserDefaults.standard.set(deviceStateEnabled, forKey: "deviceStateEnabled")
+            sendPreferences()
             updateSensors()
         }
     }
@@ -142,7 +162,7 @@ final class Wife: ObservableObject {
             guard let self else { return }
             self.computerAudio.bluetoothEnded()
             self.updateConnection()
-            // 拿着手机走出电脑蓝牙范围时，立即拉起 4G/5G IPv6 或 DHT 外网无线会话
+            // 拿着手机走出电脑蓝牙范围时，立即拉起 蜂窝 IPv6 或 DHT 外网无线会话
             if self.session == nil && (self.front || self.stayConnected || self.computerAudio.enabled) {
                 self.reconnectImmediately(reopenSockets: true)
             }
@@ -156,7 +176,7 @@ final class Wife: ObservableObject {
     private let heartRateMonitor = HeartRateMonitor()
     private let healthLifeMonitor = HealthLifeMonitor()
     private let lifeStateMonitor = LifeStateMonitor(headPose: .shared)
-    private var hostGates: [String: Bool] = [:]
+    @Published private var hostGates: [String: Bool] = [:]
     lazy var link: WifeLink.Link = {
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -189,6 +209,7 @@ final class Wife: ObservableObject {
     private var character = ""
     private var avatarID = ""
     private var clearingVoiceprint = false
+    private var enrollmentStart = 0
     private let avatarFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("wife-avatar.jpg")
 
@@ -203,7 +224,7 @@ final class Wife: ObservableObject {
             return (.record, { [weak self] in self?.bedtime?.resumePlayback() })
         }
         initSensors()
-        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+        _ = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
                                                 queue: .main) { [weak self] change in
             guard let self, self.bedtime != nil,
                   change.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ==
@@ -218,12 +239,7 @@ final class Wife: ObservableObject {
         let saved = keep.load()
         paired = saved["key"] != nil
         computer = (saved["here"] as? [String: Any])?["name"] as? String ?? ""
-        let card = saved["card"] as? [String: Any] ?? [:]
-        if let name = saved["her"] as? String {
-            showRole(name: name, character: saved["character"] as? String ?? "")
-        } else {
-            showRole(name: card["name"] as? String ?? "", character: card["character"] as? String ?? "")
-        }
+        showRole(name: saved["her"] as? String ?? "", character: saved["character"] as? String ?? "")
         let id = saved["avatar_id"] as? String ?? ""
         if id != avatarID {
             avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
@@ -237,6 +253,7 @@ final class Wife: ObservableObject {
         if her != title { her = title }
         let key = ChatCharacter.key(character: character, name: name) ?? "unassigned"
         guard key != chat.key else { return }
+        clearCaption()
         chat.switchCharacter(key: key)
         resetChatPlayback()
         typing = ""
@@ -251,23 +268,18 @@ final class Wife: ObservableObject {
         player.stop()
     }
 
-    private func rememberRole(_ message: [String: Any], card: Bool = false) {
+    private func rememberRole(_ message: [String: Any]) {
         let name = message["name"] as? String ?? ""
         let character = message["character"] as? String ?? ""
+        guard !name.isEmpty || !character.isEmpty else { return }
         let saved = keep.load()
-        let authoritative = !card || message["character"] != nil
-        let useRole = (!name.isEmpty || !character.isEmpty) && (authoritative || saved["her"] == nil)
-        let cacheRole = useRole && authoritative && (saved["her"] as? String != name || saved["character"] as? String != character)
-        if card || cacheRole {
+        if saved["her"] as? String != name || saved["character"] as? String != character {
             keep.update {
-                if card { $0["card"] = message }
-                if cacheRole {
-                    $0["her"] = name
-                    $0["character"] = character
-                }
+                $0["her"] = name
+                $0["character"] = character
             }
         }
-        if useRole { showRole(name: name, character: character) }
+        showRole(name: name, character: character)
     }
 
     private func chatStore(for message: [String: Any]) -> Chat {
@@ -346,7 +358,7 @@ final class Wife: ObservableObject {
         }
     }
 
-    /// 独立监听 Wi-Fi ↔ 4G/5G 蜂窝切网（不受感官开关制约）：脱离家庭 Wi-Fi 时立即重建 UDP 套接字并发起 IPv6/DHT 外网重连。
+    /// 独立监听 Wi-Fi ↔ 蜂窝切网（不受感官开关制约）：脱离家庭 Wi-Fi 时立即重建 UDP 套接字并发起 IPv6/DHT 外网重连。
     private func updateNetworkWatch() {
         let shouldWatch = paired && (front || stayConnected || computerAudio.enabled || sleeping || inCall)
         if shouldWatch {
@@ -385,7 +397,7 @@ final class Wife: ObservableObject {
         let previous = netSignature
         netSignature = signature
         guard !previous.isEmpty, previous != signature, satisfied else { return }
-        // 网络接口已切换（如离开家 Wi-Fi 切到 4G/5G，或刚回到家 Wi-Fi）：旧套接字绑定已失效，立即重开并拨号，无需等 180 秒超时
+        // 网络接口已切换（如离开家 Wi-Fi 切到 蜂窝，或刚回到家 Wi-Fi）：旧套接字绑定已失效，立即重开并拨号，无需等 180 秒超时
         if let old = session {
             old.close()
         }
@@ -471,8 +483,13 @@ final class Wife: ObservableObject {
 
     // ── 会话与通道优先级（USB > Wi-Fi/蓝牙PAN > BLE） ──
 
+    private func sendPreferences() {
+        send(["type": "prefs", "voice_replies": voiceReplies, "device_state": deviceStateEnabled])
+    }
+
     private func hello(_ app: String) -> [String: Any] {
-        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID, "voice_replies": voiceReplies]
+        ["type": "hello", "app": app, "sleep": true, "avatar_id": avatarID,
+         "voice_replies": voiceReplies, "device_state": deviceStateEnabled]
     }
 
     @discardableResult
@@ -489,7 +506,7 @@ final class Wife: ObservableObject {
 
     private func updateConnection() {
         var parts: [String] = []
-        if usb.session { parts.append("USB") }
+        if usb.session { parts.append("有线") }
         if session?.closed == false { parts.append("无线") }
         if bluetooth.session { parts.append("蓝牙") }
         let via: String? = parts.isEmpty ? nil : parts.joined(separator: "与")
@@ -497,6 +514,7 @@ final class Wife: ObservableObject {
         if connected && note == "确认电脑上的 Wife 开着，再连一次。" { note = "" }
         if !connected {
             sleepAvailable = false
+            if enrollingBusy { enrollmentError("连接断了，请重新试一次") }
             typing = ""
             sentItems.removeAll()
             sentItemsAt.removeAll()
@@ -622,21 +640,10 @@ final class Wife: ObservableObject {
             if let pan = message["bt_pan_protected"] as? Bool {
                 pcBtPanProtected = pan
             }
-            var gatesOrAwakeChanged = awake != wasAwake
-            if let rawGates = message["gates"] as? [String: Any] {
-                var parsed: [String: Bool] = [:]
-                for (key, value) in rawGates {
-                    if let flag = value as? Bool { parsed[key] = flag }
-                }
-                if parsed != hostGates {
-                    hostGates = parsed
-                    gatesOrAwakeChanged = true
-                }
-            } else if awake != true, !hostGates.isEmpty {
-                hostGates = [:]
-                gatesOrAwakeChanged = true
-            }
-            if gatesOrAwakeChanged {
+            let gates = message["gates"] as? [String: Bool] ?? [:]
+            if awake != true && inCall { clearCaption() }
+            if gates != hostGates || awake != wasAwake {
+                hostGates = gates
                 if !hostAllows("haptics") { hapticEngine.stop() }
                 updateSensors()
             }
@@ -706,28 +713,54 @@ final class Wife: ObservableObject {
                 if awake == true { resend() }
             }
         case "reply":
-            typing = message["final"] as? Bool == true ? "" : message["text"] as? String ?? ""
+            let final = message["final"] as? Bool == true
+            let text = message["text"] as? String ?? ""
+            typing = final ? "" : text
+            if inCall, let turn = (message["turn"] as? NSNumber)?.int64Value {
+                beginCaption(turn)
+                if !text.isEmpty { caption = text }
+                if final && !speaking && !captionEnded {
+                    expireCaption(after: message["voiced"] as? Bool == true ? 30 : 2)
+                }
+            }
+        case "speech":
+            guard inCall, let turn = (message["turn"] as? NSNumber)?.int64Value else { return }
+            if message["on"] as? Bool == true {
+                if let current = captionTurn, current > turn { return }
+                captionEnded = false
+                beginCaption(turn)
+                speaking = true
+            } else if captionTurn == turn && !captionEnded {
+                captionEnded = true
+                speaking = false
+                expireCaption(after: 2)
+            }
         case "cancel":
-            typing = ""
+            if !inCall || captionTurn == (message["turn"] as? NSNumber)?.int64Value {
+                typing = ""
+                clearCaption()
+            }
         case "call":
             if let reason = message["note"] as? String { note = reason }
         case "voiceprint":
-            enrollingBusy = false
-            voiceprints = (message["count"] as? NSNumber)?.intValue ?? voiceprints
-            if let err = message["error"] as? String, !err.isEmpty {
-                enrollFailed = true
-                enrolling = err
-            } else {
-                enrollFailed = false
-                enrolling = clearingVoiceprint ? "已清掉手机声纹" : "电脑记下了"
+            guard enrollingBusy else { return }
+            if let error = message["error"] as? String, !error.isEmpty {
+                if error.contains("太短") || error.contains("人声") {
+                    enrollmentError(error)
+                } else {
+                    enrollmentError("电脑没能记下这次更改，请稍后再试")
+                }
+            } else if let count = message["count"] as? Int,
+                      (clearingVoiceprint ? count == 0 : count > enrollmentStart) {
+                voiceprints = count
+                enrollingBusy = false
+                enrolling = clearingVoiceprint ? "声纹已清空" : "电脑记下了"
                 if !clearingVoiceprint { enrollConfirmed += 1 }
+            } else {
+                enrollmentError("电脑还没确认，麻烦再试一次")
             }
-            clearingVoiceprint = false
         case "here":
             work.async { self.link.remember(message) }
-        case "card":
-            rememberRole(message, card: true)
-            if awake == true { resend() }
         case "haptic":
             guard hapticsEnabled && hostAllows("haptics") else { return }
             let pattern = message["pattern"] as? String ?? ""
@@ -826,13 +859,15 @@ final class Wife: ObservableObject {
              voice: recording)
     }
 
-    func sendTouch(_ gesture: String, intensity: Double = 0.7, durationMs: Int = 0) {
-        touchSensor.reportGesture(gesture, intensity: intensity, durationMs: durationMs)
+    func pet() {
+        guard hapticsEnabled && hostAllows("haptics") else { return }
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        touchSensor.reportGesture("pet", intensity: 0.7, durationMs: 500)
     }
 
     private var sentItemsAt: [String: Date] = [:]
 
-    private func hostAllows(_ gate: String) -> Bool {
+    func hostAllows(_ gate: String) -> Bool {
         connected && awake == true && (hostGates[gate] ?? false)
     }
 
@@ -846,7 +881,7 @@ final class Wife: ObservableObject {
             self.send(["type": "camera_frame", "ts": ts, "trigger": trigger, "facing": facing, "jpeg": Crypto.b64(jpeg)])
         }
         touchSensor.onTouch = { [weak self] gesture, intensity, durationMs in
-            guard let self, self.connected else { return }
+            guard let self, self.hapticsEnabled, self.hostAllows("haptics") else { return }
             self.send(["type": "touch", "gesture": gesture, "intensity": intensity, "duration_ms": durationMs])
         }
         heartRateMonitor.onReading = { [weak self] reading in
@@ -890,7 +925,7 @@ final class Wife: ObservableObject {
     private func updateSensors() {
         let activeUI = front || inCall
         let keepBg = activeUI || stayConnected || sleeping || computerAudio.enabled
-        touchSensor.setActive(paired && activeUI)
+        touchSensor.setActive(paired && activeUI && hapticsEnabled && hostAllows("haptics"))
         cameraSampler.setActive(paired && cameraEnabled && hostAllows("camera") && activeUI) { [weak self] in
             self?.cameraEnabled = false
             self?.note = "没有相机权限：在 iPhone 的设置里给 Wife 打开相机"
@@ -997,7 +1032,7 @@ final class Wife: ObservableObject {
             return
         }
         guard sleepAvailable else {
-            note = "电脑上的 Wife 还没更新到哄睡版本"
+            note = "她现在还没准备好哄睡"
             return
         }
         note = ""
@@ -1047,19 +1082,19 @@ final class Wife: ObservableObject {
 
     func call() {
         guard let session else {
-            note = connected ? "实时通话需要无线连接，当前通道可发语音消息" : "还没连上电脑，连上了再打"
+            note = connected ? "连上无线网络就能通话，现在可以发语音" : "还没连上电脑，连上了再打"
             connect()
             return
         }
         guard !computerAudio.enabled else {
-            note = "先停电脑音频中转，再打电话"
+            note = "先把电脑声音从耳机切回来，再打电话"
             return
         }
         guard !sleeping else {
             note = "先停下哄睡，再打电话"
             return
         }
-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async {
                 guard granted else {
                     self.note = "没有麦克风权限就没法通话"
@@ -1087,12 +1122,38 @@ final class Wife: ObservableObject {
         }
     }
 
+    private func beginCaption(_ turn: Int64) {
+        if !captionEnded { captionExpiry?.cancel() }
+        if captionTurn != turn {
+            clearCaption()
+            captionTurn = turn
+        }
+    }
+
+    private func expireCaption(after seconds: TimeInterval) {
+        captionExpiry?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.clearCaption() }
+        captionExpiry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func clearCaption() {
+        captionExpiry?.cancel()
+        captionExpiry = nil
+        captionTurn = nil
+        captionEnded = false
+        caption = ""
+        speaking = false
+    }
+
     func hangUp() { stopCall(tell: true) }
 
     private func stopCall(tell: Bool) {
         if tell { session?.message(["type": "call", "on": false]) }
         voice?.stop()
         voice = nil
+        clearCaption()
+        typing = ""
         inCall = false
         sleeping = false
         updateNetworkWatch()
@@ -1130,27 +1191,29 @@ final class Wife: ObservableObject {
 
     // ── 手机声纹录入上行 ──
 
+    private func enrollmentError(_ reason: String) {
+        enrollingBusy = false
+        enrollFailed = true
+        enrolling = reason
+    }
+
     func enroll(_ recording: Data) {
-        guard connected else {
-            enrollFailed = true
-            enrolling = "还没连上电脑"
-            return
-        }
-        clearingVoiceprint = false
-        enrollFailed = false
-        enrollingBusy = true
-        enrolling = "电脑正在核验并记录声纹…"
-        if !send(["type": "enroll", "opus": Crypto.b64(recording)]) {
-            enrollingBusy = false
-            enrollFailed = true
-            enrolling = "通道正忙，请稍后再试"
-        }
+        requestVoiceprint(["type": "enroll", "opus": Crypto.b64(recording)], clear: false)
     }
 
     func clearVoiceprint() {
-        clearingVoiceprint = true
+        requestVoiceprint(["type": "enroll", "clear": true], clear: true)
+    }
+
+    private func requestVoiceprint(_ message: [String: Any], clear: Bool) {
+        guard !enrollingBusy else { return }
+        guard connected && awake == true else { return enrollmentError("等电脑上的她醒来再试试") }
+        enrollmentStart = voiceprints
+        clearingVoiceprint = clear
+        enrollFailed = false
         enrollingBusy = true
-        _ = send(["type": "enroll", "clear": true])
+        enrolling = "等电脑确认…"
+        if !send(message) { enrollmentError("没能送到电脑，请再试一次") }
     }
 
     // ── 配对 ──
@@ -1160,8 +1223,9 @@ final class Wife: ObservableObject {
         usb.stop()
         bluetooth.stop()
         note = "正在和电脑配对…"
+        let name = UIDevice.current.name
         work.async {
-            let problem = self.link.pair(qr, phoneName: UIDevice.current.name)
+            let problem = self.link.pair(qr, phoneName: name)
             DispatchQueue.main.async {
                 self.refresh()
                 self.note = problem ?? ""

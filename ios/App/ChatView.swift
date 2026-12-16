@@ -19,14 +19,7 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    var status: String {
-        if let activity = relay.activity { return activity }
-        guard let via = wife.connectionVia else { return wife.connectionStatus }
-        if wife.sleeping { return via + " · 哄睡中" }
-        if wife.awake == false { return via + " · 她在休息" }
-        if !wife.typing.isEmpty { return via + " · 正在回复" }
-        return via + "连着"
-    }
+    private var settling: Bool { wife.sleeping || relay.settling }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -53,43 +46,52 @@ struct ChatView: View {
         }
     }
 
-    var header: some View {
+    private var header: some View {
         HStack(spacing: 12) {
-            Avatar(name: wife.her, image: wife.avatar)
-                .onLongPressGesture(minimumDuration: 0.45) {
-                    wife.sendTouch("pet", intensity: 0.7, durationMs: 500)
-                }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(wife.her).font(.system(size: 17, weight: .bold)).foregroundStyle(P.text)
-                Label(status, systemImage: wife.sleeping ? "moon.fill" : "circle.fill")
-                    .font(.footnote).foregroundStyle(wife.sleeping ? P.nightLight : P.muted)
-                    .lineLimit(1).minimumScaleFactor(0.85)
+            PresenceAvatar(size: 46)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(wife.her).font(.headline).foregroundStyle(P.text)
+                Text(player.playing == nil ? wife.presence : "在听语音…")
+                    .font(.footnote).foregroundStyle(settling ? P.nightLight : P.muted)
             }
-            Spacer()
-            Button { computerAudio = true } label: {
-                Image(systemName: "headphones").font(.system(size: 19))
-                    .foregroundStyle(relay.enabled ? P.accent : P.muted).frame(width: 44, height: 44)
+            .lineLimit(1).minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                shortcut("耳机陪伴", "headphones", relay.enabled ? P.accent : P.text) { computerAudio = true }
+                shortcut("通话", "phone.fill", P.accent, wife.call)
+                shortcut("偏好", "slider.horizontal.3", P.text) { settings = true }
             }
-            .accessibilityLabel("电脑音频中转")
-            Button(action: wife.call) {
-                Image(systemName: "phone.fill").font(.system(size: 17)).foregroundStyle(P.accent)
-                    .frame(width: 44, height: 44).background(P.soft).clipShape(Circle())
-            }
-            .accessibilityLabel("通话")
-            Button { settings = true } label: {
-                Image(systemName: "gearshape").font(.system(size: 18)).foregroundStyle(P.muted).frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("设置")
+            .padding(2).floating(Capsule(), opaque: reduceTransparency)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .overlay(alignment: .bottom) { Rectangle().fill(P.border).frame(height: 0.5) }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private func shortcut(_ name: String, _ icon: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.body.weight(.medium)).foregroundStyle(color)
+                .frame(width: 44, height: 44).contentShape(Circle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(Text(name))
+    }
+
+    private var welcome: some View {
+        HStack(spacing: 16) {
+            Image(systemName: settling ? "moon.stars.fill" : "heart.fill")
+                .font(.title2).foregroundStyle(settling ? P.awake : P.accent)
+                .frame(width: 48, height: 48).background(P.soft, in: Circle())
+                .accessibilityHidden(true)
+            Text("今天过得怎么样？有想说的，就从这里开始吧。")
+                .font(.body).foregroundStyle(P.text).lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(22).background(P.welcome, in: RoundedRectangle(cornerRadius: 24))
     }
 
     var conversation: some View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 10) {
+                    if wife.items.isEmpty && wife.typing.isEmpty { welcome }
                     ForEach(Array(wife.items.enumerated()), id: \.element.id) { index, item in
                         if index == 0 || item.t - wife.items[index - 1].t > 5 * 60_000 { TimeLine(date: item.date) }
                         Bubble(item: item, chat: wife.chat, playing: player.playing == item.id,
@@ -113,29 +115,26 @@ struct ChatView: View {
         }
     }
 
-    @ViewBuilder var dock: some View {
+    private var controls: some View {
+        VStack(spacing: 8) {
+            quickActions.floating(Capsule(), opaque: reduceTransparency)
+            bar.floating(RoundedRectangle(cornerRadius: 27), opaque: reduceTransparency)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+    }
+
+    @ViewBuilder private var dock: some View {
         if #available(iOS 26.0, *), !reduceTransparency {
-            GlassEffectContainer(spacing: 4) {
-                VStack(spacing: 8) {
-                    quickActions.glassEffect(.regular, in: Capsule())
-                    bar.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 25))
-                }
-                .padding(.horizontal, 12).padding(.vertical, 7)
-            }
+            GlassEffectContainer(spacing: 4) { controls }
         } else {
-            VStack(spacing: 8) {
-                quickActions.background(P.surface, in: Capsule()).overlay(Capsule().strokeBorder(P.border))
-                bar.background(P.surface, in: RoundedRectangle(cornerRadius: 25))
-                    .overlay(RoundedRectangle(cornerRadius: 25).strokeBorder(P.border))
-            }
-            .padding(.horizontal, 12).padding(.vertical, 7)
+            controls
         }
     }
 
     var quickActions: some View {
         HStack(spacing: 2) {
             quick(speaking ? "打字" : "说话", speaking ? "keyboard" : "mic", speaking) { speaking.toggle() }
-            quick(wife.sleeping ? "停下哄睡" : "哄睡", wife.sleeping ? "moon.fill" : "moon", wife.sleeping) {
+            quick(settling ? "停下哄睡" : "哄睡", settling ? "moon.fill" : "moon", settling) {
                 wife.toggleSleep()
             }
             quick(wife.muted ? "打开声音" : "静音", wife.muted ? "speaker.slash.fill" : "speaker.wave.2", wife.muted) {
@@ -171,8 +170,8 @@ struct ChatView: View {
             }
             if !speaking, !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold)).foregroundStyle(.white)
-                        .frame(width: 44, height: 44).background(P.soft).clipShape(Circle())
+                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold)).foregroundStyle(P.onAccent)
+                        .frame(width: 44, height: 44).background(P.accent).clipShape(Circle())
                 }
                 .accessibilityLabel("发送")
             } else if !speaking {
@@ -197,63 +196,61 @@ struct ChatView: View {
     }
 }
 
-private struct ComputerAudioView: View {
-    @EnvironmentObject var wife: Wife
-    @Environment(\.dismiss) var dismiss
+struct ComputerAudioView: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var relay: ComputerAudio
 
     var body: some View {
         VStack(spacing: 0) {
-            TopBar(title: "电脑音频", done: { dismiss() })
+            TopBar(title: "耳机陪伴", done: { dismiss() })
             ScrollView {
-                VStack(spacing: 14) {
-                    Card {
-                        Toggle("转到 AirPods", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
-                            .tint(P.accent).disabled(wife.inCall || !wife.paired)
-                        Row(label: "电脑连接", value: wife.connectionStatus)
-                        if let pan = wife.pcBtPanProtected {
-                            Row(label: "蓝牙热点防偷流", value: pan ? "已开启" : "未开启")
-                        }
-                        Text(relay.activity ?? relay.status).font(.footnote).foregroundStyle(P.muted)
-                        Text("电脑上选好要转发的播放设备。支持 USB、局域网/蓝牙热点无线和低功耗蓝牙，优先走插线与高速无线。")
-                            .font(.footnote).foregroundStyle(P.muted)
-                    }
-                    Card {
-                        Heading("她在身边")
-                        Picker("位置", selection: $relay.profile) {
-                            ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        Text(relay.tracking
-                             ? (relay.roomAnchored ? "已按手机地磁锚定现实房间方向" : "正在跟随头部方向（建议先锚定房间正前方）")
-                             : "头部方向暂不可用，保持固定定位")
-                            .font(.footnote).foregroundStyle(P.muted)
-                        Button("把现在的方向设为房间正前方") { relay.calibrate() }
-                            .disabled(!relay.tracking).tint(P.accent)
-                        if relay.roomAnchored {
-                            Button("用手机对齐现实方向") { relay.alignToRoom() }
-                                .disabled(!relay.tracking).tint(P.accent)
-                        }
-                    }
-                    Card {
-                        slider("电脑媒体", $relay.mediaVolume)
-                        slider("她的声音", $relay.wifeVolume)
-                        slider("哄睡", $relay.bedVolume)
-                        Button(relay.settling ? "停下哄睡" : "开始哄睡") { relay.sleep() }
-                            .disabled(relay.activity == nil).tint(P.accent)
-                    }
-                }
-                .padding(16)
+                VStack(spacing: 14) { ListeningCards(relay: relay) }.padding(16)
             }
         }
+        .foregroundStyle(P.text).tint(P.accent)
         .background(P.window.ignoresSafeArea())
+    }
+}
+
+struct ListeningCards: View {
+    @EnvironmentObject private var wife: Wife
+    @ObservedObject var relay: ComputerAudio
+
+    var body: some View {
+        Card {
+            Heading("听觉与身边感")
+            Toggle("把电脑声音转到耳机", isOn: Binding(get: { relay.enabled }, set: wife.setComputerAudio))
+                .disabled(wife.inCall || !wife.paired)
+            Text(relay.enabled ? (relay.activity ?? relay.status) : "在电脑上选好播放设备，戴上耳机就能听。")
+                .font(.footnote).foregroundStyle(P.muted)
+            Picker("姿势", selection: $relay.profile) {
+                ForEach(HeadPose.Profile.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if relay.tracking {
+                Button("把现在的方向设为正前方") { relay.calibrate() }
+                if relay.roomAnchored {
+                    Button("用手机重新对齐房间方向") { relay.alignToRoom() }
+                }
+            } else {
+                Text("耳机能跟着你转头时，就可以对齐房间方向。").font(.footnote).foregroundStyle(P.muted)
+            }
+        }
         .onAppear { relay.prepareAnchorPanel() }
+        .onChange(of: relay.tracking) { _ in relay.prepareAnchorPanel() }
+        Card {
+            slider("电脑媒体", $relay.mediaVolume)
+            slider("她的声音", $relay.wifeVolume)
+            slider("哄睡", $relay.bedVolume)
+            Toggle("哄我睡", isOn: Binding(get: { wife.sleeping || relay.settling }, set: { _ in wife.toggleSleep() }))
+                .disabled(relay.enabled ? relay.activity == nil : !wife.sleepAvailable || !wife.connected)
+        }
     }
 
     private func slider(_ title: String, _ volume: Binding<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(title).foregroundStyle(P.text)
-            Slider(value: volume, in: 0...1) { Text(title) }.tint(P.accent)
+        HStack {
+            Text(title).font(.subheadline).foregroundStyle(P.text).frame(minWidth: 66, alignment: .leading)
+            Slider(value: volume, in: 0...1) { Text(title) }
         }
     }
 }
@@ -300,13 +297,13 @@ struct Bubble: View {
             Link(destination: URL(string: item.link!)!) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("▶ " + item.text).font(.system(size: 16)).foregroundStyle(P.text)
-                    Text("在B站打开").font(.system(size: 12)).foregroundStyle(P.accent)
+                    Text("打开看看").font(.system(size: 12)).foregroundStyle(P.accent)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(P.surface).clipShape(RoundedRectangle(cornerRadius: 18))
             }
         case .text:
-            Text(item.text).font(.system(size: 16)).foregroundStyle(item.his ? .white : P.text)
+            Text(item.text).font(.system(size: 16)).foregroundStyle(item.his ? P.onAccent : P.text)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(item.his ? P.accent : P.surface).clipShape(RoundedRectangle(cornerRadius: 18))
                 .textSelection(.enabled)
@@ -320,7 +317,7 @@ struct Bubble: View {
             }
         case .voice:
             if item.his {
-                voice.foregroundStyle(.white).padding(.horizontal, 14).padding(.vertical, 10)
+                voice.foregroundStyle(P.onAccent).padding(.horizontal, 14).padding(.vertical, 10)
                     .frame(width: CGFloat(min(220, 76 + item.ms / 1000 * 6)), alignment: .trailing)
                     .background(P.accent).clipShape(RoundedRectangle(cornerRadius: 18))
             } else {
@@ -415,15 +412,15 @@ struct HoldToTalk: View {
     }
 
     func begin() {
-        switch AVAudioSession.sharedInstance().recordPermission {
-        case .granted:
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
             do {
                 try recorder.start()
             } catch {
                 failed("麦克风没打开，再试一次")
             }
-        case .undetermined:
-            AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
         default:
             failed("没有麦克风权限：在 iPhone 的设置里给 Wife 打开麦克风")
         }
@@ -432,7 +429,10 @@ struct HoldToTalk: View {
     func finish() {
         guard recorder.recording else { return }
         let (recording, ms) = recorder.stop()
-        if !cancelling, ms >= shortest { sent(recording, ms) }
+        if !cancelling {
+            if ms >= shortest { sent(recording, ms) }
+            else { failed("这段有点短，按住再说一次吧") }
+        }
         cancelling = false
     }
 }

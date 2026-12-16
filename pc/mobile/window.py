@@ -14,11 +14,9 @@ from . import bt_pan
 from .link import PAIRING_SECONDS
 from .relay_capture import endpoints
 
-FIND = [("ipv6", "IPv6 直连", "不经过任何人。家里宽带要有 IPv6，光猫或路由器放行 UDP 18766。"
-                                "你在外面时家里地址变了，要等回家连上 WiFi 才会更新。"),
-        ("dht", "BT 网络（引导节点）", "平时直接拨；拨不通时，手机去 BT 的 DHT 查一次电脑的新地址。"
-                                     "电脑开着时也替别的 BT 用户回话、存东西。"),
-        ("pair", "回家重新配对", "只用配对时记下的地址，什么都不自动更新；连不上就回家重新扫码。")]
+FIND = [("ipv6", "在家更新地址", "外出时直连家里的电脑。家里要支持 IPv6，地址变了，回家连上同一网络就会更新。"),
+        ("dht", "借助公共网络找电脑", "连不上时，手机会向公共节点查询加密地址。电脑也会帮其他人转存查找信息。"),
+        ("pair", "回家重新配对", "只用扫码时的地址。地址变了，回家再扫一次。")]
 
 
 def qr_pixmap(text: str, size: int = 280) -> QPixmap:
@@ -50,8 +48,7 @@ class Window(AddonWindow):
         rows = section("配对新手机", self.body)
         self.show_code = QPushButton("显示配对码")
         self.show_code.clicked.connect(self._begin)
-        rows.add_row(control_row("配对码", "只显示这一次：手机扫过、5 分钟后或关掉窗口就作废，以后也看不到。"
-                                         "要再配一部手机就再生成一个。手机和电脑要连着同一个 WiFi。", self.show_code))
+        rows.add_row(control_row("配对码", "手机和电脑连上同一个无线网络再扫码。扫过一次、关掉窗口或过了 5 分钟就会失效。", self.show_code))
         self.code = QLabel()
         self.code.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.code_note = label("", "managementSmall")
@@ -67,21 +64,21 @@ class Window(AddonWindow):
 
         self.devices = section("配对过的手机", self.body)
 
-        relay = section("电脑音频中转", self.body)
+        relay = section("把声音送到耳机", self.body)
         self.endpoint = QComboBox()
         self._endpoints()
         self.endpoint.currentIndexChanged.connect(self._select_endpoint)
-        relay.add_row(control_row("采集的 Windows 播放设备", "在手机开启中转后，只采集这里选定的设备。", self.endpoint))
-        bluetooth = toggle_row(relay, "允许蓝牙连接与音频中转", "自动用蓝牙连接配对过的 iPhone，可以聊天，也可以中转电脑音频。",
+        relay.add_row(control_row("播放设备", "手机开启后，耳机里也能听到这台设备的声音。电脑仍会出声。", self.endpoint))
+        bluetooth = toggle_row(relay, "用蓝牙连接", "自动用蓝牙连接配对过的 iPhone，可以聊天，也可以中转电脑音频。",
                                bool(bridge.store.settings.get("relay_bluetooth", True)))
         bluetooth.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_bluetooth=on)))
         self.pan_guard = toggle_row(
             relay, "防止蓝牙热点走手机流量",
-            "连 iPhone 蓝牙个人热点走高速中转时，屏蔽 IPv4/IPv6 默认路由与路由通告，只直连手机不走外网；需要用手机流量上网时关闭即可（切换需管理员确认）。",
+            "开启后，电脑只用蓝牙热点连接手机。想借手机流量上网时再关掉，切换时需要管理员确认。",
             bool(bridge.store.settings.get("bt_pan_guard", False)),
         )
         self.pan_guard.toggled.connect(self._toggle_pan_guard)
-        remote = toggle_row(relay, "允许公网 IPv6 中转", "关闭时只通过 USB、蓝牙或本地网络发送电脑音频。",
+        remote = toggle_row(relay, "外出时也能听电脑声音", "需要家里支持 IPv6，外出收听可能消耗手机流量。",
                             bool(bridge.store.settings.get("relay_remote")))
         remote.toggled.connect(lambda on: bridge.run(lambda: bridge.store.set(relay_remote=on)))
 
@@ -133,7 +130,7 @@ class Window(AddonWindow):
             return
         self._pan_busy = True
         self.pan_guard.setEnabled(False)
-        self.status.setText("正在修改蓝牙个人区域网默认路由，请在系统提示里确认…")
+        self.status.setText("正在调整热点用量保护，请在系统提示里确认…")
 
         def worker() -> None:
             ok, st = bt_pan.set_protected(on)
@@ -152,15 +149,15 @@ class Window(AddonWindow):
         if available:
             self.bridge.sync_pan_state(protected)
         if not available:
-            self.status.setText("这台电脑没有检测到蓝牙个人区域网适配器。")
+            self.status.setText("这台电脑暂时用不了蓝牙热点。")
         elif ok and wanted:
-            self.status.setText("已开启防偷流量：连上蓝牙热点后仅直连手机，不走手机外网流量。")
+            self.status.setText("已开启热点用量保护：连上蓝牙热点后仅直连手机，不走手机外网流量。")
             self.refresh()
         elif ok:
-            self.status.setText("已关闭防偷流量：允许电脑通过蓝牙热点上网。")
+            self.status.setText("已关闭热点用量保护：允许电脑通过蓝牙热点上网。")
             self.refresh()
         else:
-            self.status.setText("没能修改蓝牙热点路由（可能取消了管理员确认），状态未改变。")
+            self.status.setText("没能更改热点设置（可能取消了管理员确认），状态未改变。")
 
     def _endpoints(self):
         self.endpoint.blockSignals(True)
@@ -196,11 +193,11 @@ class Window(AddonWindow):
         if not self.bridge.store.devices:
             self.devices.add_row(control_row("还没有", "点上面的“显示配对码”，用手机上的 Wife 扫一下。", QWidget()))
         away = self.bridge.here()["away"]
-        self.address.setText("、".join(away) if away else "没有（这个网络没有 IPv6）：外出时手机连不上")
+        self.address.setText("、".join(away) if away else "暂时只能在家连接")
 
     def _find(self, value: str) -> None:
         self.bridge.run(lambda: self.bridge.store.set(find=value))
-        self.status.setText("改好了。手机下次在家连上 WiFi、或下次通话时会知道。")
+        self.status.setText("下次在家连上无线网络，手机就会更新。")
         QTimer.singleShot(1500, self.refresh)
 
     # ── 一次性配对二维码 ──

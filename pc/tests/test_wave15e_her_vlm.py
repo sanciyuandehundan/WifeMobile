@@ -65,7 +65,7 @@ def test_sync_photo_description_non_empty_and_empty_no_dangling_colon():
 
 
 async def test_photo_with_non_empty_vlm_description_formats_clean_seen(tmp_path):
-    her = Her(tmp_path / "binding.json", tmp_path / "chat")
+    her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm({"text": "  二次元泳装角色立绘  \n"})
     her.awake = True
 
@@ -84,7 +84,7 @@ async def test_photo_with_non_empty_vlm_description_formats_clean_seen(tmp_path)
 
 @pytest.mark.parametrize("see_payload", [{"text": ""}, {"text": "   \n\t "}, {"text": None}, {}])
 async def test_photo_with_empty_or_sanitized_vlm_return_has_zero_dangling_colon(tmp_path, see_payload):
-    her = Her(tmp_path / "binding.json", tmp_path / "chat")
+    her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm(see_payload)
     her.awake = True
 
@@ -104,7 +104,7 @@ async def test_photo_with_empty_or_sanitized_vlm_return_has_zero_dangling_colon(
 
 
 async def test_photo_when_see_raises_wife_error_preserves_unavailable_fallback_without_dangling_colon(tmp_path):
-    her = Her(tmp_path / "binding.json", tmp_path / "chat")
+    her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm(raise_error=True)
     her.awake = True
 

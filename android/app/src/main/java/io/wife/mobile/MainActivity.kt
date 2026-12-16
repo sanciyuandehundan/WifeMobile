@@ -116,7 +116,7 @@ private val SENTENCES = listOf("我回来了，今天过得怎么样？", "等�
 
 /** What the screens ask the activity for: permissions, the camera, pickers, system settings. */
 private class Actions(val scan: () -> Unit, val call: () -> Unit, val photo: () -> Unit, val gallery: () -> Unit,
-                      val brain: () -> Unit, val keepRunning: () -> Unit, val running: () -> Boolean,
+                      val keepRunning: () -> Unit, val running: () -> Boolean,
                       val autostart: () -> Unit, val microphone: () -> Boolean)
 
 class MainActivity : ComponentActivity() {
@@ -136,10 +136,6 @@ class MainActivity : ComponentActivity() {
                 Wife.connectNow()
             }
         }
-    }
-
-    private val brain = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { picked ->
-        Wife.importBrain(contentResolver, picked)
     }
 
     private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -201,7 +197,6 @@ class MainActivity : ComponentActivity() {
             call = { withMicrophone { Wife.call(this) } },
             photo = ::takePhoto,
             gallery = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-            brain = { brain.launch(arrayOf("*/*")) },
             keepRunning = {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
             },
@@ -252,7 +247,7 @@ private fun Root(screen: Screen, p: Palette, a: Actions) {
 
 private fun status(screen: Screen): String = when {
     !screen.connected && screen.connecting -> "正在连她…"
-    !screen.connected -> if (Wife.offline.awake) "她在这部手机上" else "没连上电脑"
+    !screen.connected -> "等电脑上的她回来"
     screen.awake == false -> "她在休息"
     screen.sleeping -> "哄睡中"
     screen.typing.isNotEmpty() -> "她正在回复"
@@ -328,7 +323,7 @@ private fun Bar(screen: Screen, p: Palette, a: Actions, recorder: Recorder, hold
                     HoldToTalk("按住 说话", p, recorder, permitted = a.microphone, sent = Wife::sendVoice, holding = holding)
                 } else {
                     OutlinedTextField(value = typed, onValueChange = { typed = it }, modifier = Modifier.fillMaxWidth(),
-                                      singleLine = true, placeholder = { Text(if (screen.thinking) "她在想…" else "和她说说话") },
+                                      singleLine = true, placeholder = { Text("和她说说话") },
                                       shape = pill, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                       keyboardActions = KeyboardActions(onSend = { send() }),
                                       colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.border,
@@ -443,7 +438,7 @@ private fun Bubble(item: Item, p: Palette, playing: Boolean, play: () -> Unit, l
                         Text("▶ " + item.text, color = p.text, fontSize = 16.sp)
                         Text("在B站打开", color = p.accent, fontSize = 12.sp)
                     }
-                } else Text(item.text + if (item.phone) "  · 手机上的她" else "", color = if (item.his) Color.White else p.text,
+                } else Text(item.text, color = if (item.his) Color.White else p.text,
                              fontSize = 16.sp,
                              modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(if (item.his) p.accent else p.surface)
                                  .padding(horizontal = 14.dp, vertical = 10.dp))
@@ -542,7 +537,6 @@ private fun Choice(glyph: String, title: String, on: Boolean, p: Palette, flip: 
 @Composable
 private fun SettingsPage(screen: Screen, p: Palette, a: Actions, open: (String) -> Unit, back: () -> Unit) {
     var clearing by remember { mutableStateOf(false) }
-    var offline by remember { mutableStateOf(false) }
     var running by remember { mutableStateOf(a.running()) }
     LaunchedEffect(Unit) {                                   // he may come back from the system's battery settings
         while (true) {
@@ -596,8 +590,6 @@ private fun SettingsPage(screen: Screen, p: Palette, a: Actions, open: (String) 
             TextButton(onClick = a.autostart) { Text("打开自启动设置", color = p.accent) }
         }
         Spacer(Modifier.height(12.dp))
-        TextButton(onClick = { offline = !offline }) { Text("连不上电脑时", color = p.accent) }
-        if (offline) Offline(screen, p, a.brain)
         Spacer(Modifier.height(24.dp))
     }
     if (clearing) {
@@ -630,36 +622,6 @@ private fun VoiceprintPage(screen: Screen, p: Palette, a: Actions, back: () -> U
         Spacer(Modifier.height(12.dp))
         if (screen.enrolling.isNotEmpty()) Text(screen.enrolling, color = p.muted, fontSize = 13.sp)
         Text("电脑上已经有 ${screen.voiceprints} 段手机声纹", color = p.muted, fontSize = 12.sp)
-    }
-}
-
-@Composable
-private fun Offline(screen: Screen, p: Palette, pick: () -> Unit) {
-    val (model, lora) = remember(screen.offline) { Wife.offline.files() }
-    Card(p) {
-        Text("连不上电脑时：手机上的她", color = p.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(4.dp))
-        val detail = screen.offline.ifEmpty {
-            when {
-                // what each state means in two sentences, without naming a model or its size (settings cleanup 11-16)
-                model == null -> "选好大脑文件、叫醒她以后，连不上电脑时手机上的她也能回你打的字。没选时，连不上电脑她就回不了你。" +
-                    "（用数据线把大脑文件拷进手机的“下载”，再点下面选中它们。）"
-                Wife.offline.card() == null -> "大脑放好了。先在家和她连一次，手机会记下她是谁。"
-                else -> "大脑放好了" + (if (lora == null) "（没有她的说话 LoRA）" else "") + "。连不上电脑时，你打的字由手机上的她回，" +
-                    "比电脑上慢一些，也不能用她的声音。"
-            }
-        }
-        Text(detail, color = p.muted, fontSize = 12.sp)
-        if (model == null) {
-            Spacer(Modifier.height(8.dp))
-            Button(onClick = pick, enabled = !screen.thinking,
-                   colors = ButtonDefaults.buttonColors(containerColor = p.soft, contentColor = p.accent)) { Text("选择大脑文件") }
-        }
-        if (model != null && !Wife.offline.awake) {
-            Spacer(Modifier.height(8.dp))
-            Button(onClick = { Wife.wakeOffline() }, enabled = !screen.thinking,
-                   colors = ButtonDefaults.buttonColors(containerColor = p.soft, contentColor = p.accent)) { Text("叫醒手机上的她") }
-        }
     }
 }
 

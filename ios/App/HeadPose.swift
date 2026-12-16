@@ -12,8 +12,8 @@ final class HeadPose {
 
         var displayName: String {
             switch self {
-            case .desk: return "坐姿基准"
-            case .bed: return "躺姿基准"
+            case .desk: return "坐着"
+            case .bed: return "躺着"
             }
         }
     }

@@ -4,37 +4,10 @@ Third-party software in Wife for Android
 下面各节是随本应用分发的第三方组件及其许可证原文。
 The sections below list the third-party components shipped in this app and the full text of their licenses.
 
-- llama.cpp / ggml (libllama.so, libggml*.so) - MIT
-- Opus (libopus.so) - BSD-3-Clause
+- Opus - BSD-3-Clause
 - Bouncy Castle (bcprov-jdk18on) - MIT
 - AndroidX, Jetpack Compose, Material 3, Kotlin coroutines, ZXing (core), ZXing Android Embedded - Apache-2.0
-- LLVM libc++ (libc++_shared.so), LLVM OpenMP (libomp.so) - Apache-2.0 WITH LLVM-exception
-
-==============================================================================
-llama.cpp / ggml - MIT
-==============================================================================
-
-MIT License
-
-Copyright (c) 2023-2026 The ggml authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+- LLVM libc++ (libc++_shared.so) - Apache-2.0 WITH LLVM-exception
 
 ==============================================================================
 Opus - BSD-3-Clause
@@ -106,7 +79,7 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
 OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
 
 ==============================================================================
-Apache License 2.0 (AndroidX, Jetpack Compose, Material 3, Kotlin coroutines, ZXing, ZXing Android Embedded, LLVM libc++ and OpenMP)
+Apache License 2.0 (AndroidX, Jetpack Compose, Material 3, Kotlin coroutines, ZXing, ZXing Android Embedded, LLVM libc++)
 ==============================================================================
 
                                  Apache License
@@ -312,7 +285,7 @@ Apache License 2.0 (AndroidX, Jetpack Compose, Material 3, Kotlin coroutines, ZX
    limitations under the License.
 
 ==============================================================================
-LLVM exceptions to the Apache 2.0 License (LLVM libc++ and OpenMP)
+LLVM exceptions to the Apache 2.0 License (LLVM libc++)
 ==============================================================================
 
 ---- LLVM Exceptions to the Apache 2.0 License ----

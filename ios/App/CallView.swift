@@ -1,68 +1,57 @@
 import SwiftUI
 
-/// A call with her: the phone is his microphone and her speaker; her words show as she says them.
 struct CallView: View {
-    @EnvironmentObject var wife: Wife
-    @State var since = Date()
-
-    var said: String {
-        wife.typing.isEmpty ? wife.items.last(where: { !$0.his })?.text ?? "" : wife.typing
-    }
+    @EnvironmentObject private var wife: Wife
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var since = Date()
 
     var body: some View {
-        VStack(spacing: 14) {
-            Spacer().frame(height: 36)
-            Avatar(name: wife.her, image: wife.avatar, size: 112)
-                .onLongPressGesture(minimumDuration: 0.45) {
-                    wife.sendTouch("pet", intensity: 0.7, durationMs: 500)
+        VStack(spacing: 18) {
+            Spacer(minLength: 16)
+            PresenceAvatar(size: 132).padding(.bottom, 8)
+            Text(wife.her).font(.title.bold()).foregroundStyle(P.text)
+            HStack(spacing: 8) {
+                if wife.cameraEnabled && wife.hostAllows("camera") {
+                    Image(systemName: "camera.fill").foregroundStyle(P.accent)
+                        .accessibilityLabel("正在分享画面")
                 }
-            Text(wife.her).font(.system(size: 26, weight: .bold)).foregroundStyle(P.text)
-            HStack(spacing: 6) {
-                if wife.cameraEnabled {
-                    Circle().fill(P.accent.opacity(0.85)).frame(width: 7, height: 7)
-                        .accessibilityLabel("摄像头抽帧已开启")
-                }
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    Text(status(context.date)).font(.system(size: 14)).foregroundStyle(P.muted)
-                }
+                Text(wife.presence)
+                Text(since, style: .timer).monospacedDigit().fixedSize()
             }
-            Text(said).font(.system(size: 16)).foregroundStyle(P.text).multilineTextAlignment(.center).lineLimit(5)
-                .padding(.horizontal, 32).frame(minHeight: 100)
-            Spacer()
-            HStack(spacing: 12) {
+            .font(.subheadline).foregroundStyle(P.muted)
+            Text(wife.caption).font(.title3).foregroundStyle(P.text)
+                .multilineTextAlignment(.center).lineSpacing(5).lineLimit(5)
+                .truncationMode(.head).minimumScaleFactor(0.8)
+                .padding(.horizontal, 24).frame(minHeight: 84)
+            Spacer(minLength: 0)
+            if !wife.note.isEmpty { Text(wife.note).font(.footnote).foregroundStyle(P.muted) }
+            HStack(spacing: 2) {
                 choice("desktopcomputer", "在电脑旁", wife.near) { wife.setNear(!wife.near) }
-                choice("moon", wife.sleeping ? "停下哄睡" : "哄睡", wife.sleeping, wife.toggleSleep)
-                choice("speaker.slash", wife.muted ? "打开声音" : "静音", wife.muted) { wife.muted.toggle() }
+                choice("moon.fill", wife.sleeping ? "停下哄睡" : "哄睡", wife.sleeping, wife.toggleSleep)
+                choice("speaker.slash.fill", wife.muted ? "打开声音" : "静音", wife.muted) { wife.muted.toggle() }
                 choice("speaker.wave.2.fill", "外放", wife.speaker) { wife.speaker.toggle() }
             }
+            .padding(10).floating(RoundedRectangle(cornerRadius: 36), opaque: reduceTransparency)
             Button(action: wife.hangUp) {
-                Image(systemName: "phone.down.fill").font(.system(size: 28)).foregroundStyle(.white)
-                    .frame(width: 76, height: 76).background(P.danger).clipShape(Circle())
+                Image(systemName: "phone.down.fill").font(.title).foregroundStyle(.white)
+                    .frame(width: 72, height: 72).background(P.danger, in: Circle())
             }
-            .padding(.top, 10)
-            if !wife.note.isEmpty { Text(wife.note).font(.system(size: 12)).foregroundStyle(P.muted).padding(.horizontal) }
-            Spacer().frame(height: 8)
+            .accessibilityLabel("挂断").padding(.bottom, 10)
         }
-        .frame(maxWidth: .infinity)
-        .background(P.window.ignoresSafeArea())
-        .onAppear { since = Date() }
+        .padding(.horizontal, 16).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LinearGradient(colors: [P.hero, P.window], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
     }
 
-    func status(_ now: Date) -> String {
-        if wife.awake == false { return "接通了，但电脑上的她在休息" }
-        let seconds = Int(now.timeIntervalSince(since))
-        return String(format: "通话中 %d:%02d", seconds / 60, seconds % 60)
-    }
-
-    func choice(_ icon: String, _ title: String, _ on: Bool, _ flip: @escaping () -> Void) -> some View {
+    private func choice(_ icon: String, _ title: String, _ on: Bool, _ flip: @escaping () -> Void) -> some View {
         Button(action: flip) {
             VStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 20)).foregroundStyle(on ? .white : P.text)
-                    .frame(width: 58, height: 58).background(on ? P.accent : P.surface).clipShape(Circle())
+                Image(systemName: icon).font(.title3).foregroundStyle(on ? P.onAccent : P.text)
+                    .frame(width: 52, height: 52).background(on ? P.accent : P.surface, in: Circle())
                     .overlay(Circle().stroke(P.border))
-                Text(title).font(.system(size: 12)).foregroundStyle(P.muted)
+                Text(title).font(.caption).foregroundStyle(P.text).lineLimit(1).minimumScaleFactor(0.75)
             }
+            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).accessibilityAddTraits(on ? [.isSelected] : [])
     }
 }

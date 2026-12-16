@@ -360,7 +360,7 @@ class Relay:
             "route": str(path.route),
             "phone": path.wire.device.dev.hex(),
             "ready": on,
-            "network": network,
+            "network": "bluetooth" if network == "bt_pan" else network,
             "metered": network == "cellular",
         })
         if on and not state.get("ready"):
@@ -406,7 +406,7 @@ class Relay:
         path.fault = True
         note = str(exc) or "电脑音频采集没有回应"
         logger.warning("电脑音频中转停止：%s", note)
-        path.control("error", note=note)
+        path.control("error", note="暂时听不到电脑的声音，请检查播放设备和连接设置")
         await self._switch(None)
         if path.usb:
             path.wire.close()
@@ -420,7 +420,8 @@ class Relay:
                 if not path.send(MEDIA, path.media, sample=sample, payload=opus.encode(pcm) if opus else pcm):
                     break
         except (OSError, EOFError, ValueError) as exc:
-            path.control("error", note=str(exc) or "播放设备已断开")
+            logger.info("播放设备已断开：%s", exc)
+            path.control("error", note="播放设备已断开")
         path.fault = True
         self.changed.set()
 
@@ -445,7 +446,7 @@ class Relay:
     def script(self, body):
         sid = body["stream_id"]
         if stream := self.streams.get(sid):
-            at = round(body["sample"] * 48000 / stream.rate)
+            at = round(body.get("sample", 0) * 48000 / stream.rate)
             script = {key: value for key, value in body.items() if key not in ("stream_id", "sample")}
             if not stream.path.send(SCRIPT, sid, at, metadata(script), reliable=True):
                 self.audio_end(sid, False)

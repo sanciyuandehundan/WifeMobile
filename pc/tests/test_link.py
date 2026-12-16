@@ -68,9 +68,9 @@ async def test_a_session_carries_his_words_and_voice_and_her_reply(link):
     assert len(got["messages"]) == 1 and len(got["audio"]) == 1
     got["session"].message({"type": "reply", "turn": 3, "text": "欢迎回来", "final": True})
     assert (await asyncio.wait_for(phone.messages.get(), 2))["text"] == "欢迎回来"
-    card = {"type": "card", "card": "【她】" + "她记得的事。" * 800}         # ~14 KB: sent in 1000-byte pieces
-    got["session"].message(card)
-    assert await asyncio.wait_for(phone.messages.get(), 2) == card
+    large = {"type": "her", "text": "她给你留言。" * 800}         # ~14 KB: sent in 1000-byte pieces
+    got["session"].message(large)
+    assert await asyncio.wait_for(phone.messages.get(), 2) == large
 
 
 async def test_a_photo_goes_out_32_pieces_at_a_time(link):

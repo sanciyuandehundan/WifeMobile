@@ -4,7 +4,7 @@ import WifeLink
 
 final class ComputerAudio: ObservableObject {
     @Published private(set) var enabled = false
-    @Published private(set) var status = "没开"
+    @Published private(set) var status = "暂未开启"
     @Published private(set) var tracking = false
     @Published private(set) var roomAnchored = false
     @Published private(set) var settling = false
@@ -25,7 +25,7 @@ final class ComputerAudio: ObservableObject {
             switch self {
             case .bluetooth: return "蓝牙"
             case .wireless: return "无线"
-            case .usb: return "USB"
+            case .usb: return "有线"
             }
         }
     }
@@ -43,7 +43,7 @@ final class ComputerAudio: ObservableObject {
     private var offered: [Via: Route] = [:]
     @Published private var active: Route?
     private var mediaStream: UInt64 = 0
-    var activity: String? { active.map { $0.via.label + (settling ? " · 哄睡中" : " · 中转中") } }
+    var activity: String? { active.map { $0.via.label + (settling ? " · 哄睡中" : " · 正在耳机里播放") } }
     private var lastPulse = 0.0
     private var lastReady = 0.0
     private var lastListen = 0.0
@@ -66,13 +66,13 @@ final class ComputerAudio: ObservableObject {
             self.send(active, final ? "played" : "progress", stream: stream, sample: sample, info: ["whole": whole])
         }
         let notifications = NotificationCenter.default
-        notifications.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
+        _ = notifications.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
             [weak self] _ in self?.routeChanged()
         }
-        notifications.addObserver(forName: .AVAudioEngineConfigurationChange, object: PhoneAudio.shared.engine, queue: .main) {
+        _ = notifications.addObserver(forName: .AVAudioEngineConfigurationChange, object: PhoneAudio.shared.engine, queue: .main) {
             [weak self] _ in DispatchQueue.main.async { self?.routeChanged() }
         }
-        notifications.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
+        _ = notifications.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
             [weak self] note in
             guard let self, self.enabled else { return }
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
@@ -87,7 +87,7 @@ final class ComputerAudio: ObservableObject {
         enabled = on
         if !on {
             session?.message(["type": "relay", "on": false])
-            pause("没开")
+            pause("暂未开启")
             offered.values.filter { $0.via == .wireless }.forEach { send($0, "bye") }
             offered = offered.filter { $0.key != .wireless }
             timer?.cancel()
@@ -96,7 +96,7 @@ final class ComputerAudio: ObservableObject {
             return
         }
         status = "等电脑连接"
-        do { try usb.start() } catch { status = "USB 接收没能打开，仍可用无线或蓝牙" }
+        do { try usb.start() } catch { status = "数据线暂时连不上，试试无线连接" }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -147,7 +147,7 @@ final class ComputerAudio: ObservableObject {
     }
 
     func prepareAnchorPanel() {
-        mixer.pose.requestCompassWindow(seconds: 5)
+        if tracking { mixer.pose.requestCompassWindow(seconds: 5) }
         roomAnchored = mixer.pose.hasRoomAnchor
     }
 
@@ -156,17 +156,17 @@ final class ComputerAudio: ObservableObject {
             roomAnchored = mixer.pose.hasRoomAnchor
             if let active { send(active, "calibrate", info: ["position": profile.rawValue]) }
         } else {
-            status = "等耳机开始提供头部方向，再锚定正前方"
+            status = "戴好耳机，轻轻转一下头再试"
         }
     }
 
     func alignToRoom() {
         if mixer.pose.alignToRoom() {
-            status = "已用手机罗盘重新对齐现实方向"
+            status = "房间方向已对齐"
         } else if !mixer.pose.hasRoomAnchor {
-            status = "先点一次「把现在的方向设为房间正前方」"
+            status = "先点一次「把现在的方向设为正前方」"
         } else {
-            status = "正在读取手机地磁方向，请远离强磁再试一次"
+            status = "把手机拿远一点，再试着对齐"
         }
     }
 
@@ -193,7 +193,7 @@ final class ComputerAudio: ObservableObject {
         offered.removeValue(forKey: via)
         if active?.via == via {
             clear()
-            status = "连接断了，正在换路"
+            status = "正在重新连接"
         }
     }
 
@@ -216,7 +216,7 @@ final class ComputerAudio: ObservableObject {
     private func routeChanged() {
         guard enabled, !recording, !interrupted else { return }
         if mixer.running && (!PhoneAudio.shared.stereoHeadphones || !PhoneAudio.shared.engine.isRunning) {
-            pause("耳机路由改变，已暂停")
+            pause("换了耳机，已暂停")
         }
         prepare()
     }
@@ -230,7 +230,7 @@ final class ComputerAudio: ObservableObject {
                     guard let self else { return }
                     self.creatingEffect = false
                     self.effect = effect
-                    if effect == nil { self.status = "没能打开中转混音器" }
+                    if effect == nil { self.status = "耳机声音没能打开" }
                     else { self.prepare() }
                 }
             }
@@ -244,7 +244,7 @@ final class ComputerAudio: ObservableObject {
             status = "耳机就绪，等电脑切换"
             lastReady = -100
         } catch {
-            status = error.localizedDescription
+            status = (error as? MicEncoder.Problem)?.errorDescription ?? "耳机声音没能打开，请重新连接"
         }
     }
 
@@ -296,7 +296,7 @@ final class ComputerAudio: ObservableObject {
                 mixer.reset(wifi: via != .usb, bluetooth: via == .bluetooth, mediaFrames: mediaFrames)
                 mediaStream = record.stream
                 active = path
-                status = via.label + " · 中转中"
+                status = via.label + " · 正在耳机里播放"
                 if wantsBed { send(path, "sleep", info: ["on": true]) }
             }
             lastPulse = now

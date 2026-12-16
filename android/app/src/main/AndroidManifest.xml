@@ -20,7 +20,6 @@
         android:name=".App"
         android:icon="@mipmap/ic_launcher"
         android:label="Wife"
-        android:largeHeap="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
             android:name=".MainActivity"

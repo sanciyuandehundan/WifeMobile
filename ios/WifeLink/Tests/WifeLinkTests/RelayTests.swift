@@ -5,6 +5,26 @@ import XCTest
 import WifeLink
 
 final class RelayTests: XCTestCase {
+    func testPalmFollowsNearEarAndIgnoresRoomEffects() throws {
+        var fields: [String: Any] = [
+            "rate": 48000, "start": 0, "frames": 960, "voiceFrames": 960, "moveFrames": 480,
+            "positions": [[0.11, 0, 0], [1.0, 0, 0]], "reverb": 1, "roomMeters": "unused",
+            "events": [["kind": "step"]]
+        ]
+        func script() throws -> RoomScript {
+            try JSONDecoder().decode(RoomScript.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        XCTAssertFalse(try script().cupEar)
+        for key in ["cupEar", "cup_ear"] {
+            fields[key] = true
+            let room = try script()
+            XCTAssertTrue(room.cupEar)
+            XCTAssertEqual(room.palmGain(at: 0), 1)
+            XCTAssertEqual(room.palmGain(at: 480), 0)
+            fields.removeValue(forKey: key)
+        }
+    }
+
     func testLiveMediaWaitsForReorderingAndSkipsLongGaps() {
         XCTAssertNil(RelayMediaGap.concealment(gap: 960, frames: 960, waited: 0.03, reorderWait: 0.045))
         XCTAssertEqual(RelayMediaGap.concealment(gap: 960, frames: 960, waited: 0.05, reorderWait: 0.045), 1)
@@ -49,7 +69,7 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(Array(single.bytes.prefix(25)), header)
         XCTAssertEqual(try parts.receive(single), hello)
 
-        let json = Data(("{\"type\":\"card\",\"system\":\"" + String(repeating: "你好", count: 4000) + "\"}").utf8)
+        let json = Data(("{\"type\":\"her\",\"text\":\"" + String(repeating: "你好", count: 4000) + "\"}").utf8)
         for offset in stride(from: 0, to: json.count, by: RelayMessageParts.piece) {
             let part = RelayMessageParts.part(json, stream: 2, offset: offset)
             let bytes = Data([0xff]) + part.bytes

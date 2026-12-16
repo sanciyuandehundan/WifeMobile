@@ -53,7 +53,7 @@ final class HealthLifeMonitor {
                 guard self.authorized else {
                     if error != nil {
                         self.stop()
-                        self.onUnavailable?("当前签名未包含 HealthKit 权限，已自动关闭健康作息读取")
+                        self.onUnavailable?("暂时读不到健康数据，已暂停了解你的作息")
                     }
                     return
                 }

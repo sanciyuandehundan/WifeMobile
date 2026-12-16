@@ -1,42 +1,48 @@
-"""The WifeBody helper opens one WASAPI playback endpoint, never a microphone."""
+"""通过 WASAPI 镜像选定的播放设备。独立进程隔离阻塞读取和 Qt 的 COM 上下文。"""
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import subprocess
-from pathlib import Path
+import sys
 
-HELPER = Path(__file__).resolve().parents[3] / "WifeBody" / "native_audio" / "process_loopback_capture.exe"
+import numpy as np
+
 RATE, FRAME, BYTES = 48000, 480, 1920
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+COMMAND = (sys.executable, "-X", "utf8", "-u", __file__)
 
 
-def endpoints(helper=HELPER):
-    if not helper.is_file():
-        return []
+def endpoints():
     try:
-        result = subprocess.run([str(helper), "--list-endpoints"], capture_output=True, check=True,
-                                encoding="utf-8", timeout=3, creationflags=NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
+        result = subprocess.run(COMMAND, capture_output=True, check=True, timeout=5, creationflags=NO_WINDOW)
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return []
-    return [tuple(row.split("\t", 1)) for row in result.stdout.splitlines() if "\t" in row]
 
 
-async def capture(endpoint, *, helper=HELPER, exclude_pid=None):
-    if not helper.is_file():
-        raise OSError("缺少 WifeBody 的电脑音频采集组件")
-    mode = ("--exclude-stereo", str(exclude_pid)) if exclude_pid else ("--endpoint", endpoint)
-    process = await asyncio.create_subprocess_exec(str(helper), *mode, str(os.getpid()),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=BYTES * 3, creationflags=NO_WINDOW)
+def _mirror(devices, endpoint, output):
+    device = next((d for d in devices if d.isloopback and d.id == endpoint), None)
+    if device is None:
+        raise OSError("找不到选中的播放设备")
+    with device.recorder(samplerate=RATE, channels=2, blocksize=FRAME) as reader:
+        output.write(b"OK")
+        while True:
+            block = reader.record(numframes=FRAME)
+            output.write(np.clip(block * 32768, -32768, 32767).astype("<i2").tobytes())
+
+
+async def capture(endpoint):
+    process = await asyncio.create_subprocess_exec(*COMMAND, endpoint, stdout=asyncio.subprocess.PIPE,
+        stderr=subprocess.DEVNULL, limit=BYTES * 3, creationflags=NO_WINDOW)
     try:
-        line = await asyncio.wait_for(process.stderr.readline(), 3)
-        if not line.startswith(b"{") or json.loads(line) != {
-                "event": "capture_ready", "sample_rate": RATE, "channels": 2}:
-            raise OSError("无法采集选定的播放设备：" + line.decode(errors="replace").strip())
-    except (OSError, ValueError, asyncio.TimeoutError, asyncio.CancelledError):
+        if await asyncio.wait_for(process.stdout.readexactly(2), 5) != b"OK":
+            raise OSError("播放设备没有回应")
+    except (OSError, EOFError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
         await stop(process)
-        raise
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise OSError("没能听到电脑的声音，请重新选择播放设备") from exc
     return process
 
 
@@ -48,3 +54,12 @@ async def stop(process):
             pass
     # Drain the bounded pipe so Windows can deliver process exit even on a blocked reader.
     await process.communicate()
+
+
+if __name__ == "__main__":
+    import soundcard
+
+    if len(sys.argv) == 1:
+        print(json.dumps([(d.id, d.name) for d in soundcard.all_speakers()]))
+    else:
+        _mirror(soundcard.all_microphones(include_loopback=True), sys.argv[1], sys.stdout.buffer)

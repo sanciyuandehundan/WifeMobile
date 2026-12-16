@@ -17,8 +17,7 @@ android {
         versionName = "0.1"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
-            // llama.cpp is unusably slow unoptimized, so the debug build gets an optimized library too
-            cmake { arguments += listOf("-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release") }
+            cmake { arguments += listOf("-DANDROID_STL=c++_shared") }
         }
     }
     externalNativeBuild {

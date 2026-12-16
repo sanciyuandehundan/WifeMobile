@@ -1,8 +1,5 @@
 package io.wife.mobile
 
-import io.wife.mobile.brain.Prompt
-import io.wife.mobile.brain.ReplyParser
-import io.wife.mobile.brain.Said
 import io.wife.mobile.link.Bencode
 import io.wife.mobile.link.Session
 import io.wife.mobile.link.Crypto
@@ -13,8 +10,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetSocketAddress
-import java.time.ZoneId
-import java.time.ZonedDateTime
 
 /** The phone must produce the same bytes as the computer (pc/tests/vectors.json, made by pc/tests/vectors.py). */
 class VectorsTest {
@@ -80,13 +75,13 @@ class VectorsTest {
         val there = InetSocketAddress("127.0.0.1", 1)
         val key1 = Crypto.bytes(32)
         val key2 = Crypto.bytes(32)
-        val card = "她记得的事。".repeat(800)
-        Session({ data, _ -> sent += data }, byteArrayOf(1, 2, 3, 4), key1, key2, there).message(JSONObject().put("card", card))
+        val text = "她记得的事。".repeat(800)
+        Session({ data, _ -> sent += data }, byteArrayOf(1, 2, 3, 4), key1, key2, there).message(JSONObject().put("text", text))
         val heard = mutableListOf<JSONObject>()
         val phone = Session({ _, _ -> }, byteArrayOf(1, 2, 3, 4), key2, key1, there).apply { onMessage = { heard += it } }
         sent.reversed().forEach { phone.received(it, there) }  // out of order on the way
         assertTrue(sent.size > 10)
-        assertEquals(card, heard.single().getString("card"))
+        assertEquals(text, heard.single().getString("text"))
     }
 
     @Test
@@ -96,30 +91,5 @@ class VectorsTest {
         assertEquals(b.getString("encoded"), encoded.hex())
         val back = Bencode.decode(encoded) as Map<*, *>
         assertArrayEquals("abc".toByteArray(), (back["a"] as Map<*, *>)["id"] as ByteArray)
-    }
-
-    @Test
-    fun herOfflineInputReadsLikeTheComputers() {
-        val card = JSONObject().put("system", "你就是【她】这一栏里的角色。")
-            .put("card", "【她】\n名字：爱丽丝\n\n【她记得】\nM1（3天前）他喜欢蓝色\n\n【她的心情】有点想他")
-        val now = ZonedDateTime.of(2026, 10, 17, 21, 37, 5, 0, ZoneId.of("Asia/Shanghai"))
-        val talk = listOf(Said(true, "在吗", now.toInstant().toEpochMilli() - 5 * 60_000, 1),
-                          Said(false, "在呀", now.toInstant().toEpochMilli() - 5 * 60_000, 0))
-        val prompt = Prompt.build(card, talk, "想你了", 2, now)
-        assertEquals("<|im_start|>system\n你就是【她】这一栏里的角色。<|im_end|>\n<|im_start|>user\n" +
-                     "【她】\n名字：爱丽丝\n\n【她记得】\nM1（3天前）他喜欢蓝色\n\n【最近发生的事】\n5分钟前\n  他〔E1〕：在吗\n  她：在呀" +
-                     "\n\n【她的心情】有点想他\n【现在】2026-10-17T21:37:05+08:00 星期六 晚上9点37分\n【他刚说】〔E2〕想你了" +
-                     "<|im_end|>\n<|im_start|>assistant\n{\"reply\":\"", prompt)
-        assertTrue(prompt.startsWith(Prompt.stable(card)))
-        assertEquals("前天深夜", Prompt.ago(now.minusDays(2).withHour(23).toInstant().toEpochMilli(), now))
-    }
-
-    @Test
-    fun herReplyEndsAtTheClosingQuote() {
-        val parser = ReplyParser()
-        parser.feed("想你")
-        parser.feed("啦\\n\\u5462\"}多余的")
-        assertEquals("想你啦\n呢", parser.text)
-        assertTrue(parser.done)
     }
 }

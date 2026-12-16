@@ -51,7 +51,32 @@ static void short_underrun_resumes_stereo_without_prebuffer(void) {
     ring_destroy(r);
 }
 
+static float palm_power(double hz) {
+    PalmFilter filter = {0};
+    float x[480], power = 0;
+    for (int block = 0; block < 10; ++block) {
+        for (int i = 0; i < 480; ++i)
+            x[i] = 0.25f * (float)sin(6.283185307 * hz * (480 * block + i) / 48000);
+        relay_cup_ear(&filter, x, 480, 1);
+        for (int i = 0; i < 480; ++i) {
+            assert(isfinite(x[i]) && fabsf(x[i]) <= 1);
+            if (block >= 5) power += x[i] * x[i];
+        }
+    }
+    return power / 2400;
+}
+
 int main(void) {
+    assert(palm_power(460) > 0.05f && palm_power(1280) > 0.04f);
+    assert(palm_power(9000) < 0.02f);
+    PalmFilter palm = {0};
+    float full[1440];
+    for (int i = 0; i < 1440; ++i) full[i] = 1;
+    relay_cup_ear(&palm, full, 720, 1);
+    relay_cup_ear(&palm, full + 720, 720, 0);
+    for (int i = 1; i < 1440; ++i)
+        assert(fabsf(full[i]) <= 1 && fabsf(full[i] - full[i - 1]) < 0.01f);
+    assert(full[1439] == 1);
     stereo_tones_survive_bursts();
     short_underrun_resumes_stereo_without_prebuffer();
     float input[1920], left[480], right[480];

@@ -13,24 +13,24 @@ final class PhoneAudio {
 
     private init() {
         let center = NotificationCenter.default
-        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) {
+        _ = center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) {
             [weak self] _ in DispatchQueue.main.async { self?.resumeStay() }
         }
-        center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) {
+        _ = center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) {
             [weak self] note in
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if type == AVAudioSession.InterruptionType.ended.rawValue {
                 self?.resumeStay(retryOnFail: true)
             }
         }
-        center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) {
+        _ = center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) {
             [weak self] note in
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
                 DispatchQueue.main.async { self?.resumeStay() }
             }
         }
-        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) {
+        _ = center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) {
             [weak self] _ in
             guard let self else { return }
             self.silent = nil
@@ -73,7 +73,11 @@ final class PhoneAudio {
         guard self.mode == nil else { throw MicEncoder.Problem(errorDescription: "另一项声音正在使用中") }
         switch mode {
         case .call, .record:
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+            if #available(iOS 26.0, *) {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
+            } else {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+            }
         case .bedRecord:
             try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
         default:

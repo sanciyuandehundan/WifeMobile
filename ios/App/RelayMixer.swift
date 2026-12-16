@@ -6,62 +6,6 @@ import WifeLink
 
 private let sceneRate = 48000.0
 
-struct RoomScript: Decodable {
-    struct Event: Decodable {
-        let kind: String
-        let sample: Int
-        let frames: Int
-        let position: [Float]
-        let contact: Bool
-        let gain: Float
-    }
-    let rate: Int
-    let start: Int
-    let frames: Int
-    let voiceFrames: Int
-    let moveFrames: Int
-    let positions: [[Float]]
-    let events: [Event]
-    let contact: [Int]?
-    let reverb: Float
-    let roomMeters: [Float]
-
-    private enum CodingKeys: String, CodingKey {
-        case rate, start, frames, voiceFrames, moveFrames, positions, events, contact, reverb, roomMeters
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        rate = try c.decode(Int.self, forKey: .rate)
-        start = try c.decode(Int.self, forKey: .start)
-        frames = try c.decode(Int.self, forKey: .frames)
-        voiceFrames = try c.decode(Int.self, forKey: .voiceFrames)
-        moveFrames = try c.decode(Int.self, forKey: .moveFrames)
-        positions = try c.decode([[Float]].self, forKey: .positions)
-        events = try c.decode([Event].self, forKey: .events)
-        contact = try c.decodeIfPresent([Int].self, forKey: .contact)
-        reverb = try c.decodeIfPresent(Float.self, forKey: .reverb) ?? 0.0
-        roomMeters = try c.decodeIfPresent([Float].self, forKey: .roomMeters) ?? []
-    }
-
-    static func world(_ position: [Float]) -> SIMD3<Float> {
-        position.count == 3 ? SIMD3(position[0], position[2], -position[1]) : SIMD3(0.4, 0, -0.4)
-    }
-
-    func position(_ sample: Int, head: simd_quatf) -> SIMD3<Float> {
-        guard let first = positions.first else { return Self.world([]) }
-        let at = min(Float(positions.count - 1), Float(max(0, sample)) * Float(positions.count - 1) / Float(max(moveFrames, 1)))
-        let i = Int(at), u = at - Float(i)
-        let a = Self.world(positions[i])
-        let b = positions.count == 1 ? Self.world(first) : Self.world(positions[min(i + 1, positions.count - 1)])
-        let room = a + (b - a) * u
-        guard let contact, contact.count == 2 else { return room }
-        let ramp = Float(rate) * 0.08
-        let follow = max(0, min(1, Float(sample - contact[0]) / ramp, Float(contact[1] - sample) / ramp))
-        return room + (head.act(room) - room) * follow
-    }
-}
-
 /// Network input and timing live on the main queue. The realtime nodes read only C rings.
 final class RelayMixer {
     private final class Lane {
@@ -99,8 +43,7 @@ final class RelayMixer {
         var final: UInt64?
         var drainedAt: TimeInterval?
         var scripts: [(at: UInt64, script: RoomScript)] = []
-        var playedEvents = Set<Int>()
-        var scriptAt: UInt64?
+        var palm = PalmFilter()
         var played: UInt64 { ring_position(lane.ring) >= base ? ring_position(lane.ring) - base : 0 }
 
         init(_ lane: Lane, id: UInt64, wifi: Bool, frames: Int32 = 480) {
@@ -135,18 +78,14 @@ final class RelayMixer {
                     }
                 }
             }
+            if lane.channels == 1, let sheet = scripts.last(where: { $0.at <= expected }) {
+                let at = Int(Double(expected - sheet.at) * Double(sheet.script.rate) / sceneRate)
+                relay_cup_ear(&palm, &samples, UInt32(frames), sheet.script.palmGain(at: at))
+            }
             let written = ring_write(lane.ring, samples, UInt32(frames))
             if written && data != nil { hasAudio = true }
             return written || live
         }
-    }
-
-    private struct Foley {
-        let player: AVAudioPlayerNode
-        let key: UInt64
-        let whereAt: SIMD3<Float>
-        let contact: Bool
-        let gain: Float
     }
 
     private let audio = PhoneAudio.shared
@@ -156,8 +95,6 @@ final class RelayMixer {
     private let wife = Lane(1, buffer: 35)
     private let stereo = Lane(2, buffer: 35)
     private let bed = Lane(2, buffer: 40)
-    private let foleyNodes = (0..<4).map { _ in AVAudioPlayerNode() }
-    private var foley: [Foley] = []
     private var streams: [RelayRecord.Track: Stream] = [:]
     private var early: [RelayRecord] = []
     private var canceled: [UInt64] = []
@@ -202,12 +139,6 @@ final class RelayMixer {
         wife.node.renderingAlgorithm = .HRTF
         wife.node.reverbBlend = 0.0
         wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
-        for node in foleyNodes {
-            engine.attach(node)
-            engine.connect(node, to: environment, format: wife.format)
-            node.renderingAlgorithm = .HRTF
-            node.reverbBlend = 0.0
-        }
         engine.connect(environment, to: mix, format: media.format)
         engine.connect(mix, to: effect, format: media.format)
         engine.connect(effect, to: engine.mainMixerNode, format: media.format)
@@ -231,7 +162,6 @@ final class RelayMixer {
         engine.stop()
         reset(wifi: false)
         for node in [media.node, wife.node, stereo.node, bed.node] { engine.detach(node) }
-        for node in foleyNodes { engine.detach(node) }
         engine.detach(environment)
         engine.detach(mix)
         engine.detach(limiter)
@@ -380,13 +310,10 @@ final class RelayMixer {
                 heard.append(stream.id)
             }
             report(stream.id, min(stream.final ?? stream.played, stream.played), whole, true)
-            foley.filter { $0.key == stream.id }.forEach { $0.player.stop() }
-            foley.removeAll { $0.key == stream.id }
         }
         if track == .wife {
             environment.reverbParameters.enable = false
             wife.node.reverbBlend = 0.0
-            for node in foleyNodes { node.reverbBlend = 0.0 }
             wife.node.position = AVAudio3DPoint(x: 0.4, y: 0, z: -0.4)
         }
         _ = ring_clear(stream.lane.ring)
@@ -403,40 +330,12 @@ final class RelayMixer {
                 voice.scripts.removeFirst()
             }
             if let sheet = voice.scripts.first, voice.played >= sheet.at {
-                if voice.scriptAt != sheet.at {
-                    voice.scriptAt = sheet.at
-                    voice.playedEvents.removeAll()
-                    if sheet.script.reverb <= 0.0001 {
-                        environment.reverbParameters.enable = false
-                        wife.node.reverbBlend = 0.0
-                        for node in foleyNodes { node.reverbBlend = 0.0 }
-                    } else {
-                        let room = sheet.script.roomMeters.first ?? 4
-                        environment.reverbParameters.enable = true
-                        environment.reverbParameters.loadFactoryReverbPreset(room < 3.5 ? .smallRoom : .mediumRoom)
-                        environment.reverbParameters.level = -12
-                        let blend = min(0.35, max(0.0, sheet.script.reverb))
-                        wife.node.reverbBlend = blend
-                        for node in foleyNodes { node.reverbBlend = blend }
-                    }
-                }
                 let sample = Int(Double(voice.played - sheet.at) * Double(sheet.script.rate) / sceneRate)
                 let position = sheet.script.position(sample, head: pose.orientation)
                 wife.node.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
                 let lead = sheet.script.start
                 speaking = sample >= lead && sample < lead + sheet.script.voiceFrames
-                for (i, event) in sheet.script.events.enumerated() where !voice.playedEvents.contains(i) {
-                    if voice.played > sheet.at && event.sample <= sample + sheet.script.rate * 15 / 1000 {
-                        voice.playedEvents.insert(i)
-                        play(event, stream: voice.id, offset: sample - event.sample, rate: sheet.script.rate)
-                    }
-                }
             }
-        }
-        for event in foley {
-            let pos = event.contact ? pose.orientation.act(event.whereAt) : event.whereAt
-            event.player.position = AVAudio3DPoint(x: pos.x, y: pos.y, z: pos.z)
-            event.player.volume = muted ? 0 : event.gain * wifeGain
         }
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastProgress >= 0.5 {
@@ -452,37 +351,5 @@ final class RelayMixer {
         gain(wife.node, wifeGain, 0.30)
         gain(stereo.node, wifeGain, 0.30)
         gain(bed.node, streams[.bed] == nil ? 0 : bedGain * (speaking ? 0.22 : 1), speaking ? 0.12 : 0.035)
-    }
-
-    private func play(_ event: RoomScript.Event, stream: UInt64, offset: Int, rate: Int) {
-        guard let player = foleyNodes.first(where: { node in !foley.contains { $0.player === node } }) else { return }
-        let duration = min(2.0, Double(event.frames - max(0, offset)) / Double(rate))
-        guard duration > 0, let buffer = AVAudioPCMBuffer(pcmFormat: wife.format,
-            frameCapacity: AVAudioFrameCount(duration * sceneRate)), let out = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = buffer.frameCapacity
-        var seed: UInt32 = UInt32(truncatingIfNeeded: stream) ^ UInt32(truncatingIfNeeded: event.sample)
-        var noise: Float = 0
-        let coefficient: Float = event.kind == "step" || event.kind == "seat" ? 0.025 : 0.18
-        let n = Int(buffer.frameLength)
-        for i in 0..<n {
-            seed = 1664525 &* seed &+ 1013904223
-            noise += (Float(Int32(bitPattern: seed)) / 2147483648 - noise) * coefficient
-            let envelope = min(1, Float(i) / 240) * powf(1 - Float(i) / Float(max(n, 1)), 2)
-            out[i] = noise * envelope
-        }
-        let pos = RoomScript.world(event.position)
-        let whereAt = event.contact ? pose.orientation.act(pos) : pos
-        player.position = AVAudio3DPoint(x: whereAt.x, y: whereAt.y, z: whereAt.z)
-        player.volume = muted ? 0 : event.gain * wifeGain
-        foley.append(Foley(player: player, key: stream, whereAt: pos, contact: event.contact, gain: event.gain))
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
-            DispatchQueue.main.async {
-                guard let self, let player, self.foley.contains(where: { $0.player === player && $0.key == stream }) else { return }
-                player.stop()
-                self.foley.removeAll { $0.player === player }
-            }
-        }
-        let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: Double(max(0, -offset)) / Double(rate))
-        player.play(at: AVAudioTime(hostTime: host))
     }
 }

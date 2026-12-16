@@ -8,7 +8,8 @@ from types import SimpleNamespace as NS
 import av
 import numpy as np
 import pytest
-from wife_addon import WifeError
+from wife_addon import Client, WifeError
+from wife_addon.protocol import split_binary
 
 from mobile.her import ADDON_ID, OUT, REACHABLE, Her
 from mobile.store import Device
@@ -65,7 +66,7 @@ def session():
 
 @pytest.fixture
 async def her(tmp_path):
-    her = Her(tmp_path / "binding.json", tmp_path / "chat")
+    her = Her(tmp_path / "chat")
     her.client, her.awake = Wife(), True
     yield her
 
@@ -100,7 +101,7 @@ async def test_health_tracks_role_changes_and_optional_avatar_endpoint(her):
     assert "avatar" not in kinds(link.sent)
 
 
-async def test_role_is_forwarded_in_state_and_card_and_kept_with_waiting_messages(her):
+async def test_role_switch_only_sends_state_and_keeps_waiting_messages(her):
     phone, link = Device(b"device07", "phone", bytes(32), 0), session()
     her.paired(phone)
     await her._sync_health({"name": "角色甲", "character": "first"}, her._state())
@@ -109,34 +110,60 @@ async def test_role_is_forwarded_in_state_and_card_and_kept_with_waiting_message
     outbox.put({"type": "her", "id": "legacy", "t": 1, "text": "没有角色标记的旧消息"})
 
     her.connected(link, phone)
-    card_sent = asyncio.Event()
+    await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
+    link.on_message({"type": "hello", "app": "open"})
+    assert [(m["type"], m["character"]) for m in link.sent[:-2]] == [
+        ("state", "first"), ("state", "second"), ("state", "second")]
+    legacy, waiting = link.sent[-2:]
+    assert legacy["id"] == "legacy" and legacy["her"] == ""
+    assert waiting["her"] == "角色甲" and waiting["character"] == "first"
 
-    def send(message):
-        link.sent.append(message)
-        if message["type"] == "card":
-            card_sent.set()
 
-    link.message = send
-    her.client.request = lambda method: {"name": "角色甲", "system": "资料"}
-    card_task = asyncio.create_task(her._fetch_card())
+def test_sdk_call_uplink_and_playback(monkeypatch):
+    packets = []
+    client = Client(ADDON_ID)
     try:
-        await asyncio.wait_for(card_sent.wait(), timeout=2)
-        assert [(m["name"], m["character"]) for m in link.sent] == [("角色甲", "first"), ("角色甲", "first")]
-
-        card_sent.clear()
-        her.client.request = lambda method: {"name": "角色甲", "system": "另一份资料"}
-        await her._sync_health({"name": "角色甲", "character": "second"}, her._state())
-        await asyncio.wait_for(card_sent.wait(), timeout=2)
-        link.on_message({"type": "hello", "app": "open"})
-        assert [(m["type"], m["character"]) for m in link.sent[-5:-2]] == [
-            ("state", "second"), ("card", "second"), ("state", "second")]
-        legacy, waiting = link.sent[-2:]
-        assert legacy["id"] == "legacy" and legacy["her"] == ""
-        assert waiting["her"] == "角色甲" and waiting["character"] == "first"
+        monkeypatch.setattr(client, "_ensure", lambda: NS(send=packets.append))
+        client.send_uplink_audio(123, b"pcm")
+        client.send_uplink_audio(123, b"")
+        assert [split_binary(p) for p in packets] == [(123, b"pcm"), (123, b"")]
+        monkeypatch.setattr(client, "request", lambda method, body, **_: (method, body))
+        assert client.playback_finished(123, True, turn_id=5) == (
+            "audio-result", {"id": 123, "played": True, "turn_id": 5})
     finally:
-        card_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await card_task
+        client.close()
+
+
+async def test_start_only_polls_health(her):
+    her.client.health = lambda: {"name": "她"}
+    her.client.close = lambda: None
+    her.start()
+    try:
+        await settle()
+        assert her.name == "她" and her.client.asked == []
+    finally:
+        her.stop()
+
+
+async def test_call_caption_follows_playback_queue(her):
+    link = session()
+    her.connected(link, Device(b"calltest", "phone", bytes(32), 0))
+    link.on_message({"type": "call", "on": True})
+    try:
+        assert her._subscription()["mobile_call"] == b"calltest".hex()
+        assert not her._subscription()["desktop_audio"]
+        her._reply({"turn_id": 8, "text": "在呀", "source": ADDON_ID, "voiced": True}, True)
+        assert link.sent[-2]["voiced"]
+        assert link.sent[-1]["type"] == "her" and link.sent[-1]["text"] == "在呀"
+        her._audio_start({"stream_id": 7, "turn_id": 8})
+        her._audio_end(7, True)
+        her._speech_done(8)
+        assert link.sent[-1] == {"type": "speech", "turn": 8, "on": True}
+        her.call.voice._finished(7)
+        her._speech_done(8)
+        assert link.sent.count({"type": "speech", "turn": 8, "on": False}) == 1
+    finally:
+        her._end_call()
 
 
 async def test_pending_message_cannot_go_to_a_different_character(her):
@@ -218,7 +245,7 @@ async def test_while_he_is_away_what_she_says_goes_to_every_phone_with_her_voice
     her._presence(True)
     await settle()
     assert her.client.subscribed[-1] == {"topics": her._subscription()["topics"], "audio": True, "audio_owner": True,
-                                         "context": REACHABLE}
+                                         "context": REACHABLE, "desktop_audio": False, "mobile_call": ""}
     her._reply({"turn_id": 8, "text": "你去哪了呀", "source": "auto"}, True)
     her._audio_start({"stream_id": 3, "turn_id": 8, "sample_rate": 32000, "channels": 1})
     her._audio_chunk(3, (np.ones(16000, dtype=np.int16) * 100).tobytes())
@@ -368,7 +395,7 @@ async def test_after_a_restart_what_she_writes_waits_for_a_phone_not_yet_connect
     """代码检查-1117: her phones were known only once one dialled; restarted while his phone was away, what she wrote
     for it went nowhere."""
     phone = Device(b"6" * 8, "小米", b"k" * 32, 0)
-    her = Her(tmp_path / "binding.json", tmp_path / "chat", [phone])
+    her = Her(tmp_path / "chat", [phone])
     her.client, her.awake = Wife(), True
     her._written({"text": "你到家了没呀"})
     assert [m["text"] for m in her.phones[phone.dev].outbox.waiting()] == ["你到家了没呀"]
@@ -495,6 +522,10 @@ async def test_sync_health_forwards_sensory_gates_to_phone_state(her):
     updated = {**gates, "health_sleep": False, "motion_activity": True}
     await her._sync_health({"name": "她", "sensory_gates": updated}, her._state())
     assert link.sent[-1]["gates"] == updated
+    await her._sync_health({"name": "她"}, her._state())
+    assert link.sent[-1]["gates"] == Her._DEFAULT_DENY_GATES
+    await her._sync_health({"name": "她", "awake": False, "sensory_gates": gates}, her._state())
+    assert not link.sent[-1]["awake"] and link.sent[-1]["gates"] == Her._DEFAULT_DENY_GATES
 
 
 async def test_mobile_haptic_downlink_forwards_to_targeted_or_all_connected_phones(her):
@@ -582,6 +613,8 @@ async def test_ble_returned_room_threshold_cooldown_and_usb_exclusion(her, monke
     # 1. Initial connect -> disconnect -> reconnect after 899s (< 15m): must NOT trigger
     wire1 = fake_ble()
     her._bluetooth(wire1, True)
+    her._message(her.phones[device.dev], {"type": "hello", "device_state": True}, bluetooth=True)
+    her.gates = {"device_state": True}
     now[0] += 10.0
     her._bluetooth(wire1, False)
     now[0] += 899.0
@@ -629,6 +662,17 @@ async def test_ble_returned_room_threshold_cooldown_and_usb_exclusion(her, monke
             "ble_returned_room": {"away_minutes": 16},
         }),
     ]
+
+
+async def test_ble_return_requires_device_state_on_both_sides(her):
+    device = Device(b"ble00002", "iPhone", b"k" * 32, 0)
+    phone = her._phone(device)
+    for local, remote in [(True, False), (False, True)]:
+        phone.device_state = local
+        her.gates = {"device_state": remote}
+        phone.ble_disconnected_at = her._now() - 1200
+        her._bluetooth(NS(device=device, closed=False, message=lambda _: True), True)
+        assert phone.ble_return_reported_at == 0
 
 
 async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerates_malformed(her):

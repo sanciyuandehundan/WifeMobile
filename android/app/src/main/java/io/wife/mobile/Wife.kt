@@ -1,6 +1,5 @@
 package io.wife.mobile
 
-import android.content.ContentResolver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,11 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.AudioManager
-import android.net.Uri
-import android.provider.OpenableColumns
-import android.speech.tts.TextToSpeech
 import androidx.core.content.ContextCompat
-import io.wife.mobile.brain.Offline
 import io.wife.mobile.link.Crypto
 import io.wife.mobile.link.Keep
 import io.wife.mobile.link.Link
@@ -36,7 +31,6 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.Locale
 
 data class Screen(
     val paired: Boolean = false,
@@ -58,16 +52,13 @@ data class Screen(
     val voiceprints: Int = 0,
     val enrolling: String = "",           // what the computer said about the last voiceprint recording
     val note: String = "",
-    val offline: String = "",             // her brain on the phone: what state it is in
-    val thinking: Boolean = false,
 )
 
 /** The app's one state: the link to the computer and the session on it (kept by LinkService), the conversation,
- *  calls, and her brain on the phone for when the computer can't be reached. */
+ *  and calls. */
 object Wife {
     lateinit var keep: Keep
     lateinit var link: Link
-    lateinit var offline: Offline
     @Volatile lateinit var chat: Chat
         private set
     private lateinit var characters: File
@@ -80,7 +71,6 @@ object Wife {
     @Volatile private var voice: Voice? = null
     @Volatile private var bedtime: Voice? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private var speech: TextToSpeech? = null
     @Volatile private var lastVoiceSent = 0L
 
     fun start(context: Context) {
@@ -95,14 +85,11 @@ object Wife {
         }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
         keep = Vault(File(context.filesDir, "link.bin"))
         link = Link(keep).apply { onHere = { refresh() } }
-        // inside the app's own storage: Android wipes an Android/data folder it didn't create (it took 4.7 GB with it)
-        offline = Offline(File(context.filesDir, "brain").apply { mkdirs() }, keep)
         val chatRoot = File(context.filesDir, "chat")
         characters = File(chatRoot, "characters")
         Chat.archiveLegacy(chatRoot, characters)
         chat = Chat(File(characters, "unassigned"))
         screen.update { it.copy(voiceReplies = settings().getBoolean("voiceReplies", false)) }
-        speech = TextToSpeech(context) { if (it == TextToSpeech.SUCCESS) speech?.language = Locale.CHINESE }
         refresh()
         shown()
     }
@@ -111,9 +98,7 @@ object Wife {
     fun refresh() {
         val saved = keep.load()
         val here = saved.optJSONObject("here") ?: JSONObject()
-        val card = saved.optJSONObject("card")
-        if (saved.has("her")) showRole(saved.optString("her"), saved.optString("character"))
-        else showRole(card?.optString("name").orEmpty(), card?.optString("character").orEmpty())
+        showRole(saved.optString("her"), saved.optString("character"))
         screen.update { it.copy(paired = saved.has("key"), computer = here.optString("name")) }
     }
 
@@ -128,24 +113,13 @@ object Wife {
         screen.update { it.copy(her = name.ifEmpty { "她" }, items = chat.items, typing = if (changed) "" else it.typing) }
     }
 
-    private fun rememberRole(message: JSONObject, card: Boolean = false) {
+    private fun rememberRole(message: JSONObject) {
         val name = message.optString("name")
         val character = message.optString("character")
-        val key = Chat.characterKey(character, name) ?: return
+        Chat.characterKey(character, name) ?: return
         val saved = keep.load()
-        if (card && !message.has("character")) {
-            if (!saved.has("her") || (saved.optString("her") == name && saved.optString("character").isEmpty())) {
-                keep.update { it.put("card", message) }
-                if (!saved.has("her")) showRole(name, character)
-            }
-            return
-        }
-        if (card || saved.optString("her") != name || saved.optString("character") != character) {
+        if (saved.optString("her") != name || saved.optString("character") != character) {
             keep.update {
-                if (card) it.put("card", message)
-                else it.optJSONObject("card")?.let { old ->
-                    if (Chat.characterKey(old.optString("character"), old.optString("name")) != key) it.remove("card")
-                }
                 it.put("her", name).put("character", character)
             }
         }
@@ -186,7 +160,7 @@ object Wife {
                 session.onAudio = { seq, frame -> (voice ?: bedtime)?.heard(seq, frame) }
             }
             if (made == null) {
-                screen.update { it.copy(connecting = false, connected = false, note = if (front) unreachable() else it.note) }
+                screen.update { it.copy(connecting = false, connected = false, note = if (front) "等电脑上的她回来再试试。" else it.note) }
                 withTimeoutOrNull(wait) { wake.receive() }
                 wait = minOf(wait * 2, 60_000)
                 continue
@@ -263,7 +237,6 @@ object Wife {
                 it.copy(voiceprints = message.optInt("count", it.voiceprints), enrolling = message.optString("error").ifEmpty { "电脑记下了" })
             }
             "here" -> link.remember(message)
-            "card" -> rememberRole(message, card = true)
         }
     }
 
@@ -297,8 +270,6 @@ object Wife {
 
     fun type(text: String) {
         val words = text.trim().ifEmpty { return }
-        val s = session
-        if ((s == null || screen.value.awake != true) && offline.awake) return answerHere(words)
         post(Item(newId(), true, System.currentTimeMillis(), "text", words, pending = true))
     }
 
@@ -373,7 +344,6 @@ object Wife {
         bedtime?.muted = muted
         if (muted) {
             Player.stop()
-            speech?.stop()
         }
     }
 
@@ -391,7 +361,6 @@ object Wife {
         if (screen.value.sleeping) return
         if (!screen.value.call) {
             Player.stop()
-            speech?.stop()
             val audio = Voice(app, s, playbackOnly = true).also { it.muted = screen.value.muted }
             bedtime = audio
             audio.start()
@@ -454,63 +423,5 @@ object Wife {
 
     fun clearVoiceprint() {
         session?.message(JSONObject().put("type", "enroll").put("clear", true))
-    }
-
-    // ── her brain on the phone, when the computer can't be reached ──
-
-    @Synchronized
-    private fun answerHere(words: String) {
-        val card = offline.card() ?: return note("还没有她的资料：先连上电脑")
-        val store = chat
-        store.add(Item(newId(), true, System.currentTimeMillis(), "text", words))
-        shown()
-        screen.update { it.copy(thinking = true) }
-        scope.launch {
-            val (reply, stats) = offline.answer(words, store.key, card) { text ->
-                synchronized(this@Wife) { if (chat.key == store.key) screen.update { it.copy(typing = text) } }
-            }
-            synchronized(this@Wife) {
-                screen.update { it.copy(thinking = false, offline = stats, typing = if (chat.key == store.key) "" else it.typing) }
-                if (reply.isNotEmpty()) {
-                    val destination = if (chat.key == store.key) chat else Chat(File(characters, store.key))
-                    destination.add(Item(newId(), false, System.currentTimeMillis(), "text", reply, phone = true))
-                    if (destination === chat) {
-                        shown()
-                        if (!screen.value.muted) speech?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "her")
-                    }
-                }
-            }
-        }
-    }
-
-    /** Copies the brain files he picked (from Download, say) into the app. */
-    fun importBrain(resolver: ContentResolver, picked: List<Uri>) {
-        if (picked.isEmpty()) return
-        screen.update { it.copy(thinking = true) }
-        scope.launch(Dispatchers.IO) {
-            try {
-                for ((i, uri) in picked.withIndex()) {
-                    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.moveToFirst()) it.getString(0) else null } ?: "brain-$i.gguf"
-                    screen.update { it.copy(offline = "正在放进第 ${i + 1}/${picked.size} 个：$name…") }
-                    resolver.openInputStream(uri)!!.use { input -> File(offline.folder, name).outputStream().use(input::copyTo) }
-                }
-                screen.update { it.copy(thinking = false, offline = "大脑放好了。") }
-            } catch (e: Exception) {
-                screen.update { it.copy(thinking = false, offline = "没放进去：${e.message}（手机空间可能不够）") }
-            }
-        }
-    }
-
-    fun wakeOffline() {
-        screen.update { it.copy(thinking = true, offline = "正在叫醒手机上的她…（大脑文件大，要等一会儿）") }
-        scope.launch(Dispatchers.IO) {
-            val result = offline.load()
-            screen.update { it.copy(thinking = false, offline = result) }
-        }
-    }
-
-    private fun unreachable(): String {
-        return if (offline.awake) "" else "确认电脑上的 Wife 开着，再连一次。"
     }
 }

@@ -10,7 +10,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** What the phone keeps: the link key, the computer's addresses, her offline card and talk. Encrypted with a key
+/** What the phone keeps: the link key, the computer's addresses, and the active character. Encrypted with a key
  *  that never leaves Android's Keystore; nothing in the app shows the link key. */
 class Vault(private val file: File) : Keep {
     private fun key(): SecretKey {

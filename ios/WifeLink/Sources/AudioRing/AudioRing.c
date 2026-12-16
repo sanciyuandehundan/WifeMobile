@@ -147,3 +147,29 @@ void relay_limit(float *left, float *right, uint32_t frames, float *gain, float 
     }
     *gain = g;
 }
+
+// 48 kHz，沿用宿主的 460 Hz / 1280 Hz 峰值和 3100 Hz 高架衰减，无延迟反射。
+// 每个流独立保留滤波器状态，14 ms 内平滑切换。总混音仍经 relay_limit。
+void relay_cup_ear(PalmFilter *filter, float *mono, uint32_t frames, float strength) {
+    static const float eq[3][5] = {
+        {1.006918048f, -1.974164391f, 0.970830630f, -1.974164391f, 0.977748679f},
+        {1.008954358f, -1.913747163f, 0.931973487f, -1.913747163f, 0.940927845f},
+        {0.580586295f, -0.781801314f, 0.297640251f, -1.515242368f, 0.611667600f},
+    };
+    if (strength == 0 && filter->mix == 0) return;
+    for (uint32_t i = 0; i < frames; ++i) {
+        float y = mono[i];
+        for (int k = 0; k < 3; ++k) {
+            const float *b = eq[k];
+            float *z = filter->z[k];
+            float out = b[0] * y + z[0];
+            z[0] = b[1] * y - b[3] * out + z[1];
+            z[1] = b[2] * y - b[4] * out;
+            y = out;
+        }
+        filter->mix += fmaxf(-1.f/672, fminf(1.f/672, strength - filter->mix));
+        float peak = fabsf(y);
+        if (peak > 0.8f) y = copysignf(1.f - 0.04f / (peak - 0.6f), y);
+        mono[i] += filter->mix * (y - mono[i]);
+    }
+}

@@ -2,7 +2,7 @@ import Foundation
 import Security
 import WifeLink
 
-/// What the phone keeps (the link key, the computer's addresses, her card) in the Keychain: encrypted by iOS, kept on
+/// What the phone keeps (the link key, the computer's addresses, the active character) in the Keychain: encrypted by iOS, kept on
 /// this phone only (not in iCloud or backups), and nothing in the app shows the link key.
 final class Vault: Keep {
     private let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword,

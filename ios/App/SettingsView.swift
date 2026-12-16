@@ -3,7 +3,6 @@ import SwiftUI
 /// 设置页与手机端声纹录入页（米白与暖可可卡片风格，就地展开录制声纹）。
 struct SettingsView: View {
     @EnvironmentObject var wife: Wife
-    @ObservedObject private var relay = Wife.shared.computerAudio
     @Environment(\.dismiss) var dismiss
     @State var scanning = false
     @State var clearing = false
@@ -13,152 +12,103 @@ struct SettingsView: View {
     @State private var archivedChat: Chat? = nil
 
     var body: some View {
-        if enrolling {
-            VoiceprintView { enrolling = false }
-        } else {
-            settings
+        Group {
+            if enrolling { VoiceprintView { enrolling = false } } else { settings }
+        }
+        .preferredColorScheme(wife.appearance.scheme)
+    }
+
+    private func sense(_ title: String, _ gate: String, _ value: Binding<Bool>) -> some View {
+        let allowed = wife.hostAllows(gate)
+        return Toggle(isOn: value) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if !allowed { Text("电脑上暂未开启").font(.caption).foregroundStyle(P.muted) }
+            }
+        }
+        .disabled(!allowed && !value.wrappedValue)
+    }
+
+    private var connection: some View {
+        Card {
+            Heading("电脑连接与省流量")
+            Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
+            Row(label: "现在", value: wife.connectionStatus)
+            if let pan = wife.pcBtPanProtected {
+                Row(label: "电脑热点用量保护", value: pan ? "已开启" : "未开启")
+            }
+            Toggle("后台保持连接", isOn: $wife.stayConnected)
+            Text("锁屏后也能及时收到消息，会多用一点电。关掉后，哄睡仍会继续。")
+                .font(.caption).foregroundStyle(P.muted)
+            Toggle("蜂窝省流量保护", isOn: $wife.cellularDataGuard)
+            Text("使用蜂窝网络或低数据模式时，暂停定时分享画面。")
+                .font(.caption).foregroundStyle(P.muted)
+            Divider()
+            Row(label: "手机声纹", value: "\(wife.voiceprints) 段")
+            Text("让她从周围的说话声里认出你。手机声纹单独存在电脑上。")
+                .font(.caption).foregroundStyle(P.muted)
+            HStack {
+                Button("录手机声纹") { enrolling = true }.foregroundStyle(P.accent)
+                Spacer()
+                if wife.voiceprints > 0 {
+                    Button("清掉声纹") { clearing = true }.foregroundStyle(P.danger)
+                }
+            }
+            .disabled(wife.enrollingBusy || !wife.connected || wife.awake != true)
+            if !wife.enrolling.isEmpty {
+                Text(wife.enrolling).font(.caption).foregroundStyle(wife.enrollFailed ? P.danger : P.muted)
+            }
         }
     }
 
-    var settings: some View {
+    private var records: some View {
+        Card {
+            Button("重新配对") { scanning = true }.foregroundStyle(P.accent)
+            if wife.chat.hasArchive {
+                Button("查看以前的聊天") { archivedChat = wife.chat.store(for: "legacy") }.foregroundStyle(P.accent)
+            }
+            Button("清空当前聊天记录", role: .destructive) {
+                chatToClear = wife.chat.key
+                clearingChat = true
+            }
+            .foregroundStyle(P.danger)
+            .disabled(wife.items.isEmpty)
+            .confirmationDialog("清空当前聊天记录？", isPresented: $clearingChat, titleVisibility: .visible) {
+                Button("清空", role: .destructive) { wife.clearChat(key: chatToClear) }
+            } message: {
+                Text("只删除这部手机上和她的消息、语音和照片，无法撤销。")
+            }
+        }
+    }
+
+    private var settings: some View {
         VStack(spacing: 0) {
-            TopBar(title: "设置", done: { dismiss() })
+            TopBar(title: "偏好", done: { dismiss() })
             ScrollView {
                 VStack(spacing: 14) {
                     Card {
-                        Heading("她怎么回")
-                        Toggle(isOn: $wife.voiceReplies) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("她总是用语音回").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("打字时也能听见她。哄睡时，她会自动放轻声音。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
+                        Heading("陪伴与外观")
+                        Picker("外观", selection: $wife.appearance) {
+                            ForEach(AppearanceMode.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.autoPlayVoice) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("收到语音自动播放").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("收到她发来的语音消息时自动播放。正在通话、哄睡或音频中转实时播放她时不会重复叠播。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
+                        .pickerStyle(.segmented)
+                        Toggle("她总是用语音回", isOn: $wife.voiceReplies)
+                        Toggle("收到语音自动播放", isOn: $wife.autoPlayVoice)
                     }
+                    ListeningCards(relay: wife.computerAudio)
                     Card {
-                        Heading("感官与互动")
-                        Toggle(isOn: $wife.cameraEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("摄像头抽帧").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("仅在前台或通话时低频抽帧给她看，画面只在内存里直传，不保存到手机。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.hapticsEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("细腻触觉震动").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("让她能通过轻抚、心跳或轻拍的震动回应你。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.heartRateEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("耳机心率").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("通过 HealthKit 读取 AirPods Pro 3 或蓝牙心率设备；结束时自动丢弃会话，不写入健身记录。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.healthSleepEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("健康与睡眠作息").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("解锁态只读 iPhone 睡眠作息、步数与锻炼记录，以及 AirPods Pro 3 耳机音量护耳。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.motionActivityEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("出行与头部动作").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("零定位权限感知步行与通勤状态，并在佩戴耳机时识别点头、摇头及持续低头或躺卧姿态。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Toggle(isOn: $wife.deviceStateEnabled) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("设备状态与防打扰").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("感知低电量、充电/锁屏、专注模式，以及深夜充电锁屏自动静默不打扰。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
+                        Heading("随身感知与回应")
+                        sense("让她看看眼前的画面", "camera", $wife.cameraEnabled)
+                        sense("轻轻震动回应你", "haptics", $wife.hapticsEnabled)
+                        sense("感受你的心跳起伏", "heart_rate", $wife.heartRateEnabled)
+                        sense("了解你的作息与步数", "health_sleep", $wife.healthSleepEnabled)
+                        sense("感知你的动静与点头", "motion_activity", $wife.motionActivityEnabled)
+                        sense("充电休息时安静不打扰", "device_state", $wife.deviceStateEnabled)
                     }
-                    Card {
-                        Heading("电脑与流量")
-                        Row(label: "配对的电脑", value: wife.computer.isEmpty ? "电脑" : wife.computer)
-                        Row(label: "现在", value: wife.connectionStatus)
-                        if let activity = relay.activity { Row(label: "电脑音频", value: activity) }
-                        if let pan = wife.pcBtPanProtected {
-                            Row(label: "电脑蓝牙热点防偷流", value: pan ? "已开启（仅直连不走外网）" : "未开启")
-                        }
-                        Toggle(isOn: $wife.cellularDataGuard) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("蜂窝与热点省流量保护").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("在 4G/5G 蜂窝网络或系统低数据模式下自动暂停周期性画面抽帧，防止后台偷跑手机流量。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Button("重新配对") { scanning = true }
-                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(P.accent).padding(.top, 2)
-                    }
-                    Card {
-                        Heading("聊天记录")
-                        Button("清空当前聊天记录", role: .destructive) {
-                            chatToClear = wife.chat.key
-                            clearingChat = true
-                        }
-                        .foregroundStyle(P.danger)
-                        .disabled(wife.items.isEmpty)
-                        .confirmationDialog("清空当前聊天记录？", isPresented: $clearingChat, titleVisibility: .visible) {
-                            Button("清空", role: .destructive) { wife.clearChat(key: chatToClear) }
-                        } message: {
-                            Text("只会删除这部手机上当前角色的消息、语音和照片，无法撤销。")
-                        }
-                        if wife.chat.hasArchive {
-                            Button("查看旧版聊天记录") { archivedChat = wife.chat.store(for: "legacy") }.foregroundStyle(P.accent)
-                        }
-                    }
-                    Card {
-                        Heading("声纹")
-                        Text("录过以后，手机传来的声音（通话、语音消息）要对得上你的声纹，她才当成是你说的。还没录时，配对过的手机就算你。")
-                            .font(.system(size: 13)).foregroundStyle(P.muted)
-                        Row(label: "已经录了", value: "\(wife.voiceprints) 段")
-                        HStack(spacing: 18) {
-                            Button("录手机声纹") { enrolling = true }.buttonStyle(.borderedProminent).tint(P.accent)
-                            if wife.voiceprints > 0 {
-                                Button("清掉手机声纹") { clearing = true }.font(.system(size: 15)).foregroundStyle(P.danger)
-                            }
-                        }
-                        .padding(.top, 2)
-                    }
-                    Card {
-                        Heading("收她的消息")
-                        Toggle(isOn: $wife.stayConnected) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("在后台一直连着").font(.system(size: 15)).foregroundStyle(P.text)
-                                Text("锁屏或离开电脑后自动保持连接收她的消息，会多用一点电。哄睡播放不受这个开关影响。")
-                                    .font(.system(size: 12)).foregroundStyle(P.muted)
-                            }
-                        }
-                        .tint(P.accent)
-                        Text("关闭后，打开 Wife 就能看到她留给你的消息。")
-                            .font(.system(size: 12)).foregroundStyle(P.muted)
-                    }
+                    connection
+                    records
                 }
-                .padding(16)
+                .font(.subheadline).foregroundStyle(P.text).tint(P.accent).padding(16)
             }
         }
         .background(P.window.ignoresSafeArea())
@@ -204,7 +154,6 @@ private struct ArchivedChatView: View {
     }
 }
 
-/// 手机端声纹采集界面：等电脑确认写入 eres2netv2-phone 成功后再推进下一句，报错时留在当前句方便重读，并支持继续补录提升防误触率。
 struct VoiceprintView: View {
     static let sentences = ["我回来了，今天过得怎么样？", "等我一下，我先去倒杯水。", "今天天气不错，我们出去走走吧。",
                             "晚上想吃点什么？我来做饭。", "这首歌真好听，再放一遍吧。"]
@@ -218,21 +167,21 @@ struct VoiceprintView: View {
         VStack(spacing: 0) {
             TopBar(title: "录手机声纹", back: back)
             VStack(alignment: .leading, spacing: 16) {
-                Text("用平常说话的声音读下面这句：按住按钮读，读完松开。一共 \(Self.sentences.count) 句，电脑会把手机里你的声纹单独记下来防误触。")
+                Text("按住按钮，用平常的声音读一句，读完松手。")
                     .font(.system(size: 14)).foregroundStyle(P.muted)
                 if index < Self.sentences.count {
                     Card {
                         Text("第 \(index + 1) 句，共 \(Self.sentences.count) 句").font(.system(size: 13)).foregroundStyle(P.muted)
                         Text(Self.sentences[index]).font(.system(size: 22, weight: .semibold)).foregroundStyle(P.text)
                     }
-                    HoldToTalk(recorder: recorder, title: wife.enrollingBusy ? "正在上传核验…" : "按住 读这句", shortest: 1500,
+                    HoldToTalk(recorder: recorder, title: wife.enrollingBusy ? "等电脑确认…" : "按住 读这句", shortest: 1500,
                                sent: { recording, _ in wife.enroll(recording) },
                                failed: { wife.enrolling = $0 })
-                    .disabled(!wife.connected || wife.sleeping || wife.enrollingBusy)
+                    .disabled(!wife.connected || wife.awake != true || wife.sleeping || wife.enrollingBusy)
                 } else {
                     Card {
                         Text("这一组录好了。以后手机传来的声音，电脑都会核对是不是你。").font(.system(size: 17)).foregroundStyle(P.text)
-                        Button("再录一组（多录几句更准）") {
+                        Button("再录一组") {
                             wife.enrolling = ""
                             index = 0
                         }
@@ -249,8 +198,7 @@ struct VoiceprintView: View {
         .background(P.window.ignoresSafeArea())
         .overlay { if recorder.recording { RecordingBadge(recorder: recorder) } }
         .onAppear {
-            wife.enrolling = ""
-            wife.enrollingBusy = false
+            if !wife.enrollingBusy { wife.enrolling = "" }
         }
         .onChange(of: wife.enrollConfirmed) { _ in
             if index < Self.sentences.count { index += 1 }

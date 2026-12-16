@@ -1,4 +1,4 @@
-"""WifeMobile 收尾单测：蓝牙热点防偷流（含 IPv6 RA 与网卡剥离）、手机声纹 eres2netv2-phone 落盘闭环、
+"""WifeMobile 收尾单测：蓝牙热点防偷流（含 IPv6 RA 与网卡剥离）、手机声纹 注册、
 USB > Wi-Fi/蓝牙PAN > BLE 全通道优先级、离席地址推送、DHT 零节点补发及 audit-1117 边界防护。"""
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import pytest
 
 from mobile import bencode, bt_pan, net
 from mobile.crypto import b64, seal, x25519_pair
-from mobile.her import Her
+from mobile.her import Her, WifeError
 from mobile.link import Link
 from mobile.relay import Relay, Wireless
 from mobile.relay_wire import (
@@ -99,9 +99,15 @@ def test_net_keeps_bt_pan_local_ipv4_but_strips_cellular_public_ipv6(monkeypatch
     assert "2408:8409:dead::2" in net.global_ipv6(exclude_bt_pan=False)
 
 
-def test_relay_network_kind_reports_bt_pan_and_cellular_accurately():
+async def test_relay_network_kind_reports_bt_pan_and_cellular_accurately():
     dev = Device(b"devnet01", "iphone", bytes(32), 0)
-    relay = Relay(lambda: {dev.dev: dev}, {}, lambda *_: None, lambda *_: None)
+    leases = []
+
+    async def api(method, body):
+        leases.append((method, body["network"], body["metered"]))
+        return {"ready": True}
+
+    relay = Relay(lambda: {dev.dev: dev}, {}, api, lambda *_: None)
 
     def make_wireless(ip: str):
         sess = SimpleNamespace(addr=(ip, 18766), closed=False)
@@ -111,48 +117,23 @@ def test_relay_network_kind_reports_bt_pan_and_cellular_accurately():
     assert relay._network_kind(make_wireless("172.20.10.1")) == "bt_pan"
     assert relay._network_kind(make_wireless("192.168.1.8")) == "wifi"
     assert relay._network_kind(make_wireless("2409:8900:1234::9")) == "cellular"
+    await relay._lease(make_wireless("172.20.10.1"), True)
+    await relay._lease(make_wireless("2409:8900:1234::9"), True)
+    assert leases == [("mobile.relay", "bluetooth", False), ("mobile.relay", "cellular", True)]
 
 
-async def test_phone_voiceprint_enrollment_bridges_stub_addon_to_eres2netv2_phone_templates(tmp_path, monkeypatch):
-    wife_root = tmp_path / "WifeBody"
-    phone_dir = wife_root / "engines" / "asr_engine" / "speakers" / "master" / "eres2netv2-phone"
-    (wife_root / "engines" / "asr_engine").mkdir(parents=True)
-    binding = tmp_path / "wife-binding.json"
-    binding.write_text(json.dumps({"wife_root": str(wife_root), "addon_port": 18765}), encoding="utf-8")
-
+async def test_phone_voiceprint_uses_only_addon_rpc(tmp_path):
     device = Device(b"vpphone1", "iPhone", bytes(range(32)), 0)
-    her = Her(binding, tmp_path / "chat", [device])
+    her = Her(tmp_path / "chat", [device])
+    calls = []
 
-    # 模拟现役 Rust addon_api.rs 仅返回内存计数而不写 eres2netv2-phone/*.npy 的桩行为
-    class StubVoiceprintWife(Wife):
-        def __init__(self):
-            super().__init__()
-            self.stub_count = 0
+    def request(method, body, *, upload, timeout):
+        calls.append((method, body["action"], upload))
+        return {"count": 1 if body["action"] == "add" else 0}
 
-        def request(self, method, body=None, *, upload=None, timeout=None):
-            if method == "voiceprint":
-                if body["action"] == "add":
-                    self.stub_count += 1
-                elif body["action"] == "clear":
-                    self.stub_count = 0
-                return {"count": self.stub_count}
-            return super().request(method, body, upload=upload, timeout=timeout)
-
-    def fake_http(method: str, upload: bytes | None = None, **_):
-        if method == "POST":
-            assert upload is not None and upload[:4] == b"RIFF"
-            phone_dir.mkdir(parents=True, exist_ok=True)
-            idx = len(list(phone_dir.glob("*.npy")))
-            np.save(phone_dir / f"tpl_{idx}.npy", np.ones(192, dtype=np.float32))
-            return idx + 1
-        if method == "DELETE":
-            for p in phone_dir.glob("*.npy"):
-                p.unlink()
-            return 0
-        return len(list(phone_dir.glob("*.npy"))) if phone_dir.is_dir() else 0
-
-    monkeypatch.setattr(Her, "_http_phone_voiceprint", staticmethod(fake_http))
-    her.client, her.awake = StubVoiceprintWife(), True
+    her.client = SimpleNamespace(request=request)
+    await her._refresh_voiceprints()
+    assert her.voiceprints == 0
     sess = fake_session()
     her.connected(sess, device)
     phone = her.phones[device.dev]
@@ -163,20 +144,25 @@ async def test_phone_voiceprint_enrollment_bridges_stub_addon_to_eres2netv2_phon
     await her._enroll(phone, {"type": "enroll", "opus": _encode_phone_opus(seconds=1.8, amp=0.0)})
     assert "人声" in sess.sent[-1]["error"] and her.voiceprints == 0
 
-    # 2. 正常语音补齐落盘至 eres2netv2-phone/*.npy 并同步状态
-    await her._enroll(phone, {"type": "enroll", "opus": _encode_phone_opus(seconds=1.8, amp=4500.0)})
-    assert her.voiceprints == 1 and len(list(phone_dir.glob("*.npy"))) == 1
+    await her._enroll(phone, {"opus": _encode_phone_opus(seconds=1.8, amp=4500.0)})
     assert {"type": "voiceprint", "count": 1} in sess.sent
+    await her._enroll(phone, {"clear": True})
+    assert her.voiceprints == 0
+    assert [(m, a) for m, a, _ in calls] == [("voiceprint", a) for a in ("count", "add", "clear")]
+    assert calls[1][2].startswith(b"RIFF") and calls[0][2] is calls[2][2] is None
 
-    # 3. 清空声纹同步清理磁盘模板
-    await her._enroll(phone, {"type": "enroll", "clear": True})
-    assert her.voiceprints == 0 and len(list(phone_dir.glob("*.npy"))) == 0
+    def reject(*args, **kwargs):
+        raise WifeError("需要已配对的手机", status=403)
+
+    her.client.request = reject
+    await her._enroll(phone, {"opus": _encode_phone_opus(seconds=1.8)})
+    assert "需要已配对的手机" in sess.sent[-1]["error"] and her.voiceprints == 0
 
 
 async def test_channel_priority_usb_over_wireless_over_ble_and_away_pushes_here(tmp_path):
     device = Device(b"prio0001", "iPhone", bytes(range(32)), 0)
     here_payload = {"type": "here", "name": "PC", "find": "dht", "lan": ["192.168.1.2:18766"], "away": ["[240e::1]:18766"]}
-    her = Her(tmp_path / "binding.json", tmp_path / "chat", [device], here=lambda: here_payload)
+    her = Her(tmp_path / "chat", [device], here=lambda: here_payload)
     her.client, her.awake = Wife(), True
 
     # 建立真实加密 USB 内存流、无线会话与 BLE 链路
